@@ -64,7 +64,12 @@ Before Phase 1 implementation, the repository contained:
 - `shetabpy.database.transactions`: `transaction(session)` async context manager (top-level or nested savepoint) and typed Pydantic DTO mappers (`map_model`, `map_models`).
 - `shetabpy.database.alembic`: `build_alembic_config`, portable relative-path `render_alembic_env_template`, `upgrade_head`, and `downgrade`.
 
-## 8. Remaining Phases Roadmap
+## 8. Phase 6 Implemented Scope
 
-- **Phase 6:** TypeScript definitions and static OpenAPI JSON (`shetabpy generate types`).
+- `shetabpy.typescript.generator`: Recursive model/enum collector (handling nested models, self-referential recursive models, `Enum`s, `Literal`s, nullable/optional fields, tuples, `Record<K, V>`, and union arrays) emitting `export enum`, `export interface`, and `export interface ApiRoutes`.
+- `shetabpy.typescript.schemas`: Static OpenAPI `3.1.0` JSON generator (`generate_openapi_schema`, `render_openapi_json`) lifting Pydantic `$defs` into `components.schemas` and capturing path/query/header/cookie parameters, JSON/form request bodies, and typed responses.
+- `shetabpy.core.compiler` & `shetabpy.cli.main`: `shetabpy generate types` (`--output`, `--openapi`, `--no-openapi`, rejecting absolute paths) and `shetabpy build` emitting `.shetab/compiled_app.py`, `.shetab/manifest.json`, `.shetab/types.ts`, and `.shetab/openapi.json`.
+
+## 9. Remaining Phases Roadmap
+
 - **Phase 7:** Persistent Worker + Ephemeral/Serverless adapters, `/healthz` & `/readyz`, Docker template, `shetabpy dev`/`start`, and comparative benchmarks.

@@ -17,6 +17,7 @@ from shetabpy.core.compiler import (
 from shetabpy.core.discovery import load_pyproject_scan_config
 from shetabpy.core.metadata import RouteDefinition
 from shetabpy.exceptions import ShetabError
+from shetabpy.typescript import render_openapi_json, render_typescript_definitions
 
 
 def _ensure_cwd_on_sys_path() -> None:
@@ -88,7 +89,10 @@ def _cmd_build(args: argparse.Namespace) -> int:
     )
     print(
         f"Built {result.route_count} route(s): "
-        f"{result.compiled_app_path.as_posix()}, {result.manifest_path.as_posix()}"
+        f"{result.compiled_app_path.as_posix()}, "
+        f"{result.manifest_path.as_posix()}, "
+        f"{result.types_path.as_posix()}, "
+        f"{result.openapi_path.as_posix()}"
     )
     return 0
 
@@ -129,6 +133,36 @@ def _cmd_routes(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(_format_routes_table(registry.routes))
+    return 0
+
+
+def _cmd_generate_types(args: argparse.Namespace) -> int:
+    _ensure_cwd_on_sys_path()
+    scan_arg: list[str] | None = getattr(args, "scan", None)
+    output_arg: str | None = getattr(args, "output", None)
+    openapi_arg: str | None = getattr(args, "openapi", None)
+    no_openapi = bool(getattr(args, "no_openapi", False))
+
+    scan_modules, default_dir = _resolve_scan_and_output(scan_arg)
+    types_path = Path(output_arg) if output_arg is not None else default_dir / "types.ts"
+    if types_path.is_absolute():
+        raise ShetabError("TypeScript output path must be a project-relative path, not absolute.")
+
+    openapi_path = Path(openapi_arg) if openapi_arg is not None else default_dir / "openapi.json"
+    if not no_openapi and openapi_path.is_absolute():
+        raise ShetabError("OpenAPI output path must be a project-relative path, not absolute.")
+
+    registry = build_registry(scan=scan_modules)
+    types_path.parent.mkdir(parents=True, exist_ok=True)
+    types_path.write_text(render_typescript_definitions(registry), encoding="utf-8")
+
+    generated = [types_path.as_posix()]
+    if not no_openapi:
+        openapi_path.parent.mkdir(parents=True, exist_ok=True)
+        openapi_path.write_text(render_openapi_json(registry), encoding="utf-8")
+        generated.append(openapi_path.as_posix())
+
+    print(f"Generated {len(registry.routes)} route contract(s): {', '.join(generated)}")
     return 0
 
 
@@ -182,6 +216,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print compiled route metadata as JSON.",
     )
     routes_parser_cmd.set_defaults(func=_cmd_routes)
+
+    generate_parser = subparsers.add_parser(
+        "generate",
+        help="Generate static application artifacts.",
+    )
+    generate_subparsers = generate_parser.add_subparsers(dest="generate_target", required=True)
+    gen_types_cmd = generate_subparsers.add_parser(
+        "types",
+        help="Generate TypeScript definitions and static OpenAPI JSON.",
+    )
+    gen_types_cmd.add_argument(
+        "--scan",
+        action="append",
+        help="Module or package name to scan (repeatable).",
+    )
+    gen_types_cmd.add_argument(
+        "--output",
+        default=None,
+        help="Relative output file path for TypeScript definitions (default: .shetab/types.ts).",
+    )
+    gen_types_cmd.add_argument(
+        "--openapi",
+        default=None,
+        help="Relative output file path for OpenAPI JSON (default: .shetab/openapi.json).",
+    )
+    gen_types_cmd.add_argument(
+        "--no-openapi",
+        action="store_true",
+        help="Skip emitting OpenAPI JSON.",
+    )
+    gen_types_cmd.set_defaults(func=_cmd_generate_types)
 
     return parser
 

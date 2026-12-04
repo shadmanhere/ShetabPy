@@ -63,8 +63,12 @@ def test_cli_check_routes_and_build_commands(
     assert rc_build == 0
     build_out = capsys.readouterr().out
     assert ".shetab/compiled_app.py" in build_out
+    assert ".shetab/types.ts" in build_out
+    assert ".shetab/openapi.json" in build_out
     assert (tmp_path / ".shetab" / "compiled_app.py").is_file()
     assert (tmp_path / ".shetab" / "manifest.json").is_file()
+    assert (tmp_path / ".shetab" / "types.ts").is_file()
+    assert (tmp_path / ".shetab" / "openapi.json").is_file()
 
 
 def test_cli_check_fails_on_duplicate_routes(
@@ -150,3 +154,73 @@ async def index(svc: Inject[GoodSvc]) -> dict[str, str]:
     rc_build = main(["build", "--scan", good_mod, "--output", ".shetab"])
     assert rc_build == 0
     assert (tmp_path / ".shetab" / "compiled_app.py").is_file()
+
+
+def test_cli_generate_types_writes_portable_ts_and_openapi(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import re
+
+    mod_name = "cli_types_app"
+    (tmp_path / f"{mod_name}.py").write_text(
+        """from __future__ import annotations
+
+from enum import StrEnum
+
+from pydantic import BaseModel
+
+from shetabpy import GET, POST
+
+
+class Status(StrEnum):
+    OK = "ok"
+
+
+class ItemIn(BaseModel):
+    name: str
+    status: Status = Status.OK
+
+
+class ItemOut(BaseModel):
+    id: int
+    name: str
+
+
+@GET("/items")
+async def list_items() -> list[ItemOut]:
+    return []
+
+
+@POST("/items", status_code=201)
+async def create_item(data: ItemIn) -> ItemOut:
+    return ItemOut(id=1, name=data.name)
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    sys.modules.pop(mod_name, None)
+
+    rc = main(["generate", "types", "--scan", mod_name])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert ".shetab/types.ts" in out
+    assert ".shetab/openapi.json" in out
+
+    ts_text = (tmp_path / ".shetab" / "types.ts").read_text(encoding="utf-8")
+    openapi_text = (tmp_path / ".shetab" / "openapi.json").read_text(encoding="utf-8")
+
+    abs_pattern = re.compile(r"(?:[A-Za-z]:[/\\]|/Users/|/home/)")
+    assert not abs_pattern.search(ts_text)
+    assert not abs_pattern.search(openapi_text)
+    assert "export enum Status" in ts_text
+    assert "export interface ItemOut" in ts_text
+    assert json.loads(openapi_text)["openapi"] == "3.1.0"
+
+    # Absolute output path must be rejected (Rule 17).
+    rc_abs = main(["generate", "types", "--scan", mod_name, "--output", str(tmp_path / "abs.ts")])
+    assert rc_abs == 1
+    assert "project-relative" in capsys.readouterr().err

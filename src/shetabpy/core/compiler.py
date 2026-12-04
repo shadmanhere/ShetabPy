@@ -29,6 +29,8 @@ from shetabpy.http.response import Response
 from shetabpy.routing.matching import RouteMatcher
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
+from shetabpy.typescript.generator import render_typescript_definitions
+from shetabpy.typescript.schemas import render_openapi_json
 
 _TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "f", "no", "n", "off"})
@@ -641,6 +643,8 @@ class BuildArtifactResult:
 
     compiled_app_path: Path
     manifest_path: Path
+    types_path: Path
+    openapi_path: Path
     route_count: int
 
 
@@ -1226,11 +1230,13 @@ def build_compiled_artifacts(
     di_graph: DependencyGraph | None = None,
     max_body_bytes: int = 1_048_576,
 ) -> BuildArtifactResult:
-    """Write compiled_app.py and manifest.json into *output_dir*."""
+    """Write compiled_app.py, manifest.json, types.ts, and openapi.json into *output_dir*."""
     routes = registry.freeze()
     output_dir.mkdir(parents=True, exist_ok=True)
     compiled_app_path = output_dir / "compiled_app.py"
     manifest_path = output_dir / "manifest.json"
+    types_path = output_dir / "types.ts"
+    openapi_path = output_dir / "openapi.json"
 
     compiled_source = render_compiled_app_source(
         registry,
@@ -1238,12 +1244,18 @@ def build_compiled_artifacts(
         max_body_bytes=max_body_bytes,
     )
     manifest_source = render_manifest_json(registry, di_graph=di_graph)
+    types_source = render_typescript_definitions(registry)
+    openapi_source = render_openapi_json(registry)
 
     compiled_app_path.write_text(compiled_source, encoding="utf-8")
     manifest_path.write_text(manifest_source, encoding="utf-8")
+    types_path.write_text(types_source, encoding="utf-8")
+    openapi_path.write_text(openapi_source, encoding="utf-8")
 
     return BuildArtifactResult(
         compiled_app_path=compiled_app_path,
         manifest_path=manifest_path,
+        types_path=types_path,
+        openapi_path=openapi_path,
         route_count=len(routes),
     )
