@@ -70,6 +70,10 @@ Before Phase 1 implementation, the repository contained:
 - `shetabpy.typescript.schemas`: Static OpenAPI `3.1.0` JSON generator (`generate_openapi_schema`, `render_openapi_json`) lifting Pydantic `$defs` into `components.schemas` and capturing path/query/header/cookie parameters, JSON/form request bodies, and typed responses.
 - `shetabpy.core.compiler` & `shetabpy.cli.main`: `shetabpy generate types` (`--output`, `--openapi`, `--no-openapi`, rejecting absolute paths) and `shetabpy build` emitting `.shetab/compiled_app.py`, `.shetab/manifest.json`, `.shetab/types.ts`, and `.shetab/openapi.json`.
 
-## 9. Remaining Phases Roadmap
+## 9. Phase 7 Implemented Scope (Foundation Complete)
 
-- **Phase 7:** Persistent Worker + Ephemeral/Serverless adapters, `/healthz` & `/readyz`, Docker template, `shetabpy dev`/`start`, and comparative benchmarks.
+- `shetabpy.deployment.shutdown`: `ShutdownController` with active request tracking, 503 draining middleware (preserving `/healthz` and `/readyz` bypass), and bounded `drain(timeout)` waiting.
+- `shetabpy.deployment.health`: `HealthRegistry` (sync/async readiness checks) and `create_health_router(...)` exposing `/healthz` (200) and `/readyz` (200 / 503 when checks fail or draining).
+- `shetabpy.deployment.adapters`: `RuntimeProfile`, `PersistentWorkerAdapter` (single- and multi-worker Uvicorn execution), and `EphemeralAdapter` (cold-start ASGI & AWS Lambda HTTP API v2 event execution) running the exact same compiled application.
+- `shetabpy.cli.main`: Added `shetabpy dev`, `shetabpy start` (`--mode persistent|ephemeral`, `--workers`), and `shetabpy new <project>` scaffolding.
+- `examples/production_app.py`, `examples/docker/Dockerfile`, `examples/docker/docker-compose.yml`, and `benchmarks/bench_asgi.py` (reproducible ASGI microbenchmarks).

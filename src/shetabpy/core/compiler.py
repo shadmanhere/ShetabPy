@@ -164,12 +164,18 @@ def _populate_registry(
         all_controllers.extend(discovered.controllers)
         all_routers.extend(discovered.routers)
 
+    router_origin_map: dict[int, tuple[str, str]] = (
+        {r_id: (r_mod, r_name) for r_id, r_mod, r_name in discovered.router_origins}
+        if discovered is not None
+        else {}
+    )
     for func in all_functions:
         registry.add_function(func)
     for controller_cls in all_controllers:
         registry.add_controller(controller_cls)
     for router in all_routers:
-        registry.add_router(router)
+        r_mod, r_name = router_origin_map.get(id(router), (None, None))
+        registry.add_router(router, router_module=r_mod, router_name=r_name)
     registry.freeze()
 
 
@@ -741,22 +747,34 @@ def render_compiled_app_source(
         has_route_di = bool(route_def.di_params)
         route_needs_di = has_ctrl_di or has_route_di
 
-        handler_alias = (
-            imports.add(route_def.controller_cls.__module__, route_def.controller_cls.__name__)
-            if route_def.controller_cls is not None
-            else imports.add(route_def.handler_module, route_def.handler.__name__)
-        )
-
-        call_target = handler_alias
-        if route_def.controller_cls is not None and not has_ctrl_di:
-            ctrl_alias = controller_aliases.get(route_def.controller_cls)
-            if ctrl_alias is None:
-                ctrl_alias = f"_ctrl_{len(controller_aliases)}"
-                controller_aliases[route_def.controller_cls] = ctrl_alias
-                controller_lines.append(f"{ctrl_alias} = {handler_alias}()")
-            call_target = f"{ctrl_alias}.{route_def.handler.__name__}"
-        elif route_def.controller_cls is not None and has_ctrl_di:
-            call_target = f"_ctrl_inst.{route_def.handler.__name__}"
+        handler_alias = ""
+        if (
+            "<locals>" in route_def.handler_qualname
+            and route_def.router_module is not None
+            and route_def.router_name is not None
+            and route_def.router_entry_index is not None
+        ):
+            router_alias = imports.add(route_def.router_module, route_def.router_name)
+            call_target = f"{router_alias}.entry_handler({route_def.router_entry_index})"
+        else:
+            handler_alias = (
+                imports.add(
+                    route_def.controller_cls.__module__,
+                    route_def.controller_cls.__name__,
+                )
+                if route_def.controller_cls is not None
+                else imports.add(route_def.handler_module, route_def.handler_qualname)
+            )
+            call_target = handler_alias
+            if route_def.controller_cls is not None and not has_ctrl_di:
+                ctrl_alias = controller_aliases.get(route_def.controller_cls)
+                if ctrl_alias is None:
+                    ctrl_alias = f"_ctrl_{len(controller_aliases)}"
+                    controller_aliases[route_def.controller_cls] = ctrl_alias
+                    controller_lines.append(f"{ctrl_alias} = {handler_alias}()")
+                call_target = f"{ctrl_alias}.{route_def.handler.__name__}"
+            elif route_def.controller_cls is not None and has_ctrl_di:
+                call_target = f"_ctrl_inst.{route_def.handler.__name__}"
 
         body_adapter_name: str | None = None
         if route_def.body_param is not None:

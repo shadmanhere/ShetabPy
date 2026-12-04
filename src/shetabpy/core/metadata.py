@@ -77,4 +77,7 @@ class RouteDefinition:
     cookie_params: tuple[ParamSpec, ...] = ()
     form_param: ParamSpec | None = None
     controller_cls: type[object] | None = None
+    router_module: str | None = None
+    router_name: str | None = None
+    router_entry_index: int | None = None
     source_file: str | None = None

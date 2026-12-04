@@ -224,3 +224,77 @@ async def create_item(data: ItemIn) -> ItemOut:
     rc_abs = main(["generate", "types", "--scan", mod_name, "--output", str(tmp_path / "abs.ts")])
     assert rc_abs == 1
     assert "project-relative" in capsys.readouterr().err
+
+
+def test_cli_dev_start_and_new_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import re
+
+    from shetabpy.deployment import PersistentWorkerAdapter, RuntimeProfile
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+
+    # 1. `shetabpy new` scaffolds a clean project without absolute paths.
+    rc_new = main(["new", "demo-api"])
+    assert rc_new == 0
+    assert "demo-api" in capsys.readouterr().out
+
+    proj_dir = tmp_path / "demo-api"
+    assert (proj_dir / "pyproject.toml").is_file()
+    assert (proj_dir / "src" / "demo_api" / "routes.py").is_file()
+    for file_path in proj_dir.rglob("*"):
+        if file_path.is_file():
+            content = file_path.read_text(encoding="utf-8")
+            assert not re.search(r"(?:[A-Za-z]:[/\\]|/Users/|/home/)", content)
+
+    # Rejects path-traversal / non-simple project names.
+    assert main(["new", "../escape"]) == 1
+    assert "simple relative folder" in capsys.readouterr().err
+
+    # 2. `shetabpy start` fails cleanly if compiled artifact is missing.
+    assert main(["start"]) == 1
+    assert "not found" in capsys.readouterr().err
+
+    # 3. Build demo-api then verify `shetabpy start` and `shetabpy dev` invocations.
+    monkeypatch.chdir(proj_dir)
+    monkeypatch.setattr(sys, "path", [str(proj_dir / "src"), *sys.path])
+    sys.modules.pop("demo_api", None)
+    sys.modules.pop("demo_api.routes", None)
+
+    assert main(["build", "--scan", "demo_api"]) == 0
+    assert main(["start", "--mode", "ephemeral"]) == 0
+    assert "Ephemeral entrypoint ready" in capsys.readouterr().out
+
+    recorded_calls: list[tuple[object, RuntimeProfile, bool]] = []
+
+    def fake_run(
+        app_target: object,
+        profile: RuntimeProfile,
+        config: object = None,
+        *,
+        factory: bool = False,
+    ) -> None:
+        del config
+        recorded_calls.append((app_target, profile, factory))
+
+    monkeypatch.setattr(PersistentWorkerAdapter, "run", staticmethod(fake_run))
+
+    assert main(["start", "--host", "0.0.0.0", "--port", "9001", "--workers", "2"]) == 0
+    assert main(["dev", "--scan", "demo_api", "--port", "8088"]) == 0
+
+    assert len(recorded_calls) == 2
+    start_target, start_profile, start_factory = recorded_calls[0]
+    assert start_target == "shetabpy.deployment.adapters:load_compiled_app_from_env"
+    assert start_profile.workers == 2
+    assert start_profile.port == 9001
+    assert start_factory is True
+
+    dev_target, dev_profile, dev_factory = recorded_calls[1]
+    assert dev_target == "shetabpy.deployment.adapters:load_compiled_app_from_env"
+    assert dev_profile.reload is True
+    assert dev_profile.port == 8088
+    assert dev_factory is True

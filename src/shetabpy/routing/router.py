@@ -217,3 +217,7 @@ class Router:
         for child in self._children:
             entries.extend(child.iter_entries(combined_prefix, combined_tags))
         return tuple(entries)
+
+    def entry_handler(self, index: int) -> Callable[..., object]:
+        """Return the handler callable at *index* in iter_entries()."""
+        return self.iter_entries()[index].handler

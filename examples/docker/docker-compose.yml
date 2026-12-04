@@ -1,0 +1,24 @@
+services:
+  api:
+    build:
+      context: ../..
+      dockerfile: examples/docker/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      SHETAB_ENVIRONMENT: production
+      SHETAB_HOST: 0.0.0.0
+      SHETAB_PORT: "8000"
+      SHETAB_WORKERS: "2"
+      SHETAB_LOG_FORMAT: json
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)",
+        ]
+      interval: 30s
+      timeout: 3s
+      retries: 3

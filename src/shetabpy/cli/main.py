@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -16,6 +18,11 @@ from shetabpy.core.compiler import (
 )
 from shetabpy.core.discovery import load_pyproject_scan_config
 from shetabpy.core.metadata import RouteDefinition
+from shetabpy.deployment.adapters import (
+    PersistentWorkerAdapter,
+    RuntimeProfile,
+    load_compiled_app_from_path,
+)
 from shetabpy.exceptions import ShetabError
 from shetabpy.typescript import render_openapi_json, render_typescript_definitions
 
@@ -166,6 +173,187 @@ def _cmd_generate_types(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_dev(args: argparse.Namespace) -> int:
+    _ensure_cwd_on_sys_path()
+    cfg = ShetabConfig()
+    app_arg: str | None = getattr(args, "app", None)
+    scan_arg: list[str] | None = getattr(args, "scan", None)
+    host: str = getattr(args, "host", None) or cfg.host
+    port_arg: int | None = getattr(args, "port", None)
+    port: int = port_arg if port_arg is not None else cfg.port
+    reload_enabled = not bool(getattr(args, "no_reload", False))
+
+    profile = RuntimeProfile(
+        mode="persistent",
+        host=host,
+        port=port,
+        workers=1,
+        reload=reload_enabled,
+    )
+
+    if app_arg is not None:
+        PersistentWorkerAdapter.run(app_arg, profile, cfg)
+        return 0
+
+    scan_modules, output_dir = _resolve_scan_and_output(scan_arg)
+    registry, di_graph = build_application_components(scan=scan_modules, config=cfg)
+    result = build_compiled_artifacts(
+        registry,
+        output_dir=output_dir,
+        di_graph=di_graph,
+        max_body_bytes=cfg.max_request_body_bytes,
+    )
+    os.environ["SHETAB_COMPILED_APP"] = result.compiled_app_path.as_posix()
+    if reload_enabled:
+        PersistentWorkerAdapter.run(
+            "shetabpy.deployment.adapters:load_compiled_app_from_env",
+            profile,
+            cfg,
+            factory=True,
+        )
+    else:
+        app_obj = load_compiled_app_from_path(result.compiled_app_path)
+        PersistentWorkerAdapter.run(app_obj, profile, cfg)
+    return 0
+
+
+def _cmd_start(args: argparse.Namespace) -> int:
+    _ensure_cwd_on_sys_path()
+    cfg = ShetabConfig()
+    compiled_arg: str | None = getattr(args, "compiled", None)
+    _, default_dir = load_pyproject_scan_config()
+    compiled_path = (
+        Path(compiled_arg) if compiled_arg is not None else Path(default_dir) / "compiled_app.py"
+    )
+    if compiled_path.is_absolute():
+        raise ShetabError("Compiled app path must be a project-relative path, not absolute.")
+    if not compiled_path.is_file():
+        raise ShetabError(
+            f"Compiled artifact {compiled_path.as_posix()!r} not found. Run `shetabpy build` first."
+        )
+
+    mode_str = str(getattr(args, "mode", "persistent"))
+    if mode_str == "ephemeral":
+        app_obj = load_compiled_app_from_path(compiled_path)
+        print(
+            f"Ephemeral entrypoint ready: {compiled_path.as_posix()} "
+            f"(app={app_obj.config.app_name})"
+        )
+        return 0
+
+    host: str = getattr(args, "host", None) or cfg.host
+    port_arg: int | None = getattr(args, "port", None)
+    port: int = port_arg if port_arg is not None else cfg.port
+    workers_arg: int | None = getattr(args, "workers", None)
+    workers: int = workers_arg if workers_arg is not None else cfg.workers
+
+    profile = RuntimeProfile(
+        mode="persistent",
+        host=host,
+        port=port,
+        workers=workers,
+        reload=False,
+    )
+    if workers > 1:
+        os.environ["SHETAB_COMPILED_APP"] = compiled_path.as_posix()
+        PersistentWorkerAdapter.run(
+            "shetabpy.deployment.adapters:load_compiled_app_from_env",
+            profile,
+            cfg,
+            factory=True,
+        )
+    else:
+        app_obj = load_compiled_app_from_path(compiled_path)
+        PersistentWorkerAdapter.run(app_obj, profile, cfg)
+    return 0
+
+
+def _cmd_new(args: argparse.Namespace) -> int:
+    raw_name: str = str(getattr(args, "name", "")).strip()
+    if not raw_name or "/" in raw_name or "\\" in raw_name or Path(raw_name).is_absolute():
+        raise ShetabError(
+            f"Project name {raw_name!r} must be a simple relative folder name without paths."
+        )
+    if raw_name in {".", ".."}:
+        raise ShetabError(f"Invalid project name {raw_name!r}.")
+
+    pkg_name = re.sub(r"[^a-zA-Z0-9_]", "_", raw_name).strip("_").lower()
+    if not pkg_name or not pkg_name.isidentifier():
+        raise ShetabError(
+            f"Project name {raw_name!r} cannot be converted to a valid Python package name."
+        )
+
+    project_dir = Path(raw_name)
+    if project_dir.exists() and any(project_dir.iterdir()):
+        raise ShetabError(f"Target directory {raw_name!r} already exists and is not empty.")
+
+    src_pkg_dir = project_dir / "src" / pkg_name
+    src_pkg_dir.mkdir(parents=True, exist_ok=True)
+
+    (project_dir / ".gitignore").write_text(
+        ".venv/\n__pycache__/\n*.py[cod]\n.shetab/\n.env\n",
+        encoding="utf-8",
+    )
+    (project_dir / "pyproject.toml").write_text(
+        f"""[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "{raw_name}"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["shetabpy>=0.1.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/{pkg_name}"]
+
+[tool.shetabpy]
+scan = ["{pkg_name}"]
+output_dir = ".shetab"
+""",
+        encoding="utf-8",
+    )
+    (project_dir / "README.md").write_text(
+        f"""# {raw_name}
+
+Generated with `shetabpy new {raw_name}`.
+
+## Quickstart
+
+```bash
+uv sync
+uv run shetabpy dev
+uv run shetabpy build
+uv run shetabpy start
+```
+""",
+        encoding="utf-8",
+    )
+    (src_pkg_dir / "__init__.py").write_text(
+        f'"""Application package for {raw_name}."""\n',
+        encoding="utf-8",
+    )
+    (src_pkg_dir / "routes.py").write_text(
+        f"""from __future__ import annotations
+
+from shetabpy import GET, Shetab
+
+
+@GET("/")
+async def index() -> dict[str, str]:
+    return {{"message": "Hello from {raw_name}"}}
+
+
+app = Shetab(scan=["{pkg_name}"])
+""",
+        encoding="utf-8",
+    )
+
+    print(f"Created ShetabPy project at {project_dir.as_posix()}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the root ArgumentParser for the `shetabpy` CLI."""
     parser = argparse.ArgumentParser(
@@ -247,6 +435,63 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip emitting OpenAPI JSON.",
     )
     gen_types_cmd.set_defaults(func=_cmd_generate_types)
+
+    dev_cmd = subparsers.add_parser(
+        "dev",
+        help="Run development server with AOT compiler and auto-reload.",
+    )
+    dev_cmd.add_argument(
+        "--app",
+        default=None,
+        help="Explicit ASGI import target (e.g. examples.routing_app:app).",
+    )
+    dev_cmd.add_argument(
+        "--scan",
+        action="append",
+        help="Module or package name to scan (repeatable).",
+    )
+    dev_cmd.add_argument("--host", default=None, help="Bind host (default from SHETAB_HOST).")
+    dev_cmd.add_argument("--port", type=int, default=None, help="Bind port (default SHETAB_PORT).")
+    dev_cmd.add_argument(
+        "--no-reload",
+        action="store_true",
+        help="Disable auto-reload in development server.",
+    )
+    dev_cmd.set_defaults(func=_cmd_dev)
+
+    start_cmd = subparsers.add_parser(
+        "start",
+        help="Start production server from precompiled .shetab/compiled_app.py.",
+    )
+    start_cmd.add_argument(
+        "--compiled",
+        default=None,
+        help="Relative path to compiled_app.py (default: .shetab/compiled_app.py).",
+    )
+    start_cmd.add_argument("--host", default=None, help="Bind host (default from SHETAB_HOST).")
+    start_cmd.add_argument(
+        "--port", type=int, default=None, help="Bind port (default SHETAB_PORT)."
+    )
+    start_cmd.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Worker process count (default SHETAB_WORKERS).",
+    )
+    start_cmd.add_argument(
+        "--mode",
+        choices=["persistent", "ephemeral"],
+        default="persistent",
+        help="Deployment execution mode.",
+    )
+    start_cmd.set_defaults(func=_cmd_start)
+
+    new_cmd = subparsers.add_parser(
+        "new",
+        help="Scaffold a new minimal ShetabPy project.",
+    )
+    new_cmd.add_argument("name", help="Relative project folder name.")
+    new_cmd.set_defaults(func=_cmd_new)
 
     return parser
 

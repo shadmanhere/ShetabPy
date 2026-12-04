@@ -151,6 +151,9 @@ def build_route_definition(
     prefix: str = "",
     extra_tags: tuple[str, ...] = (),
     controller_cls: type[object] | None = None,
+    router_module: str | None = None,
+    router_name: str | None = None,
+    router_entry_index: int | None = None,
 ) -> RouteDefinition:
     """Validate *handler* + *metadata* and produce an immutable RouteDefinition."""
     if not callable(handler):
@@ -412,6 +415,9 @@ def build_route_definition(
         cookie_params=tuple(cookie_specs),
         form_param=form_spec,
         controller_cls=controller_cls,
+        router_module=router_module,
+        router_name=router_name,
+        router_entry_index=router_entry_index,
         source_file=_relative_source_file(handler),
     )
 
@@ -482,15 +488,24 @@ class RouteRegistry:
                     )
                 )
 
-    def add_router(self, router: Router) -> None:
+    def add_router(
+        self,
+        router: Router,
+        *,
+        router_module: str | None = None,
+        router_name: str | None = None,
+    ) -> None:
         """Register all routes collected inside a Router instance."""
-        for entry in router.iter_entries():
+        for idx, entry in enumerate(router.iter_entries()):
             self.register(
                 build_route_definition(
                     entry.handler,
                     entry.metadata,
                     prefix=entry.prefix,
                     extra_tags=entry.tags,
+                    router_module=router_module,
+                    router_name=router_name,
+                    router_entry_index=idx,
                 )
             )
 

@@ -44,6 +44,7 @@ class DiscoveryResult:
     routers: tuple[Router, ...]
     services: tuple[type[object], ...] = ()
     providers: tuple[Callable[..., object], ...] = ()
+    router_origins: tuple[tuple[int, str, str], ...] = ()
     scanned_modules: tuple[str, ...] = ()
     skipped_modules: tuple[str, ...] = ()
 
@@ -84,12 +85,14 @@ def discover_from_module_object(
     """Collect route handlers, @Controller classes, and Routers defined in *module*."""
     seen: set[int] = seen_ids if seen_ids is not None else set()
     routers: list[Router] = []
+    router_origins: list[tuple[int, str, str]] = []
     router_handler_ids: set[int] = set()
 
-    for attr_value in vars(module).values():
+    for attr_name, attr_value in vars(module).items():
         if isinstance(attr_value, Router) and id(attr_value) not in seen:
             seen.add(id(attr_value))
             routers.append(attr_value)
+            router_origins.append((id(attr_value), module.__name__, attr_name))
             for entry in attr_value.iter_entries():
                 router_handler_ids.add(id(entry.handler))
 
@@ -125,6 +128,7 @@ def discover_from_module_object(
         routers=tuple(routers),
         services=tuple(services),
         providers=tuple(providers),
+        router_origins=tuple(router_origins),
         scanned_modules=(module.__name__,),
         skipped_modules=(),
     )
@@ -147,6 +151,7 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
     all_routers: list[Router] = []
     all_services: list[type[object]] = []
     all_providers: list[Callable[..., object]] = []
+    all_router_origins: list[tuple[int, str, str]] = []
     scanned: list[str] = []
     skipped: list[str] = []
 
@@ -191,6 +196,7 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
         all_routers.extend(result.routers)
         all_services.extend(result.services)
         all_providers.extend(result.providers)
+        all_router_origins.extend(result.router_origins)
 
     return DiscoveryResult(
         functions=tuple(all_functions),
@@ -198,6 +204,7 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
         routers=tuple(all_routers),
         services=tuple(all_services),
         providers=tuple(all_providers),
+        router_origins=tuple(all_router_origins),
         scanned_modules=tuple(scanned),
         skipped_modules=tuple(dict.fromkeys(skipped)),
     )

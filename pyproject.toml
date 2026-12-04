@@ -45,12 +45,12 @@ packages = ["src/shetabpy"]
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
-include = ["src", "tests", "examples"]
+include = ["src", "tests", "examples", "benchmarks"]
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["src", "tests", "examples"]
+src = ["src", "tests", "examples", "benchmarks"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "ASYNC"]
