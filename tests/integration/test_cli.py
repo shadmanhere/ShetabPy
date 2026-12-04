@@ -226,6 +226,40 @@ async def create_item(data: ItemIn) -> ItemOut:
     assert "project-relative" in capsys.readouterr().err
 
 
+def test_cli_new_configures_local_uv_sources_when_requested_or_in_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    # 1. Outside a shetabpy checkout without --shetabpy-path -> no [tool.uv.sources].
+    assert main(["new", "external-api"]) == 0
+    capsys.readouterr()
+    ext_toml = (tmp_path / "external-api" / "pyproject.toml").read_text(encoding="utf-8")
+    assert "[tool.uv.sources]" not in ext_toml
+
+    # 2. Explicit relative --shetabpy-path -> writes [tool.uv.sources].
+    assert main(["new", "linked-api", "--shetabpy-path", "../ShetabPy"]) == 0
+    capsys.readouterr()
+    linked_toml = (tmp_path / "linked-api" / "pyproject.toml").read_text(encoding="utf-8")
+    assert '[tool.uv.sources]\nshetabpy = { path = "../ShetabPy", editable = true }' in linked_toml
+
+    # 3. Absolute --shetabpy-path must be rejected.
+    assert main(["new", "bad-api", "--shetabpy-path", str(tmp_path)]) == 1
+    assert "relative path" in capsys.readouterr().err
+
+    # 4. Inside a local shetabpy checkout -> defaults to path = "..".
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "shetabpy"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    assert main(["new", "local-api"]) == 0
+    capsys.readouterr()
+    local_toml = (tmp_path / "local-api" / "pyproject.toml").read_text(encoding="utf-8")
+    assert '[tool.uv.sources]\nshetabpy = { path = "..", editable = true }' in local_toml
+
+
 def test_cli_dev_start_and_new_commands(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

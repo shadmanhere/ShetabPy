@@ -7,8 +7,10 @@ import json
 import os
 import re
 import sys
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 
 from shetabpy.cli.watcher import DevBuildWatcher
 from shetabpy.config import ShetabConfig
@@ -293,6 +295,21 @@ def _cmd_start(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_shetabpy_source_checkout(directory: Path) -> bool:
+    pyproject_path = directory / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return False
+    try:
+        parsed = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    project_raw = parsed.get("project")
+    if not isinstance(project_raw, dict):
+        return False
+    project = cast("dict[str, object]", project_raw)
+    return project.get("name") == "shetabpy"
+
+
 def _cmd_new(args: argparse.Namespace) -> int:
     raw_name: str = str(getattr(args, "name", "")).strip()
     if not raw_name or "/" in raw_name or "\\" in raw_name or Path(raw_name).is_absolute():
@@ -301,6 +318,16 @@ def _cmd_new(args: argparse.Namespace) -> int:
         )
     if raw_name in {".", ".."}:
         raise ShetabError(f"Invalid project name {raw_name!r}.")
+
+    raw_shetabpy_path: str | None = getattr(args, "shetabpy_path", None)
+    uv_source_path: str | None = None
+    if raw_shetabpy_path is not None:
+        cleaned_source = raw_shetabpy_path.strip()
+        if not cleaned_source or Path(cleaned_source).is_absolute():
+            raise ShetabError("ShetabPy source path must be a relative path, not absolute.")
+        uv_source_path = Path(cleaned_source).as_posix()
+    elif _is_shetabpy_source_checkout(Path.cwd()):
+        uv_source_path = ".."
 
     pkg_name = re.sub(r"[^a-zA-Z0-9_]", "_", raw_name).strip("_").lower()
     if not pkg_name or not pkg_name.isidentifier():
@@ -314,6 +341,12 @@ def _cmd_new(args: argparse.Namespace) -> int:
 
     src_pkg_dir = project_dir / "src" / pkg_name
     src_pkg_dir.mkdir(parents=True, exist_ok=True)
+
+    uv_sources_block = (
+        f'\n[tool.uv.sources]\nshetabpy = {{ path = "{uv_source_path}", editable = true }}\n'
+        if uv_source_path is not None
+        else ""
+    )
 
     (project_dir / ".gitignore").write_text(
         ".venv/\n__pycache__/\n*.py[cod]\n.shetab/\n.env\n",
@@ -336,7 +369,7 @@ packages = ["src/{pkg_name}"]
 [tool.shetabpy]
 scan = ["{pkg_name}"]
 output_dir = ".shetab"
-""",
+{uv_sources_block}""",
         encoding="utf-8",
     )
     (project_dir / "README.md").write_text(
@@ -516,6 +549,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scaffold a new minimal ShetabPy project.",
     )
     new_cmd.add_argument("name", help="Relative project folder name.")
+    new_cmd.add_argument(
+        "--shetabpy-path",
+        default=None,
+        help="Relative path to a local ShetabPy checkout for `[tool.uv.sources]`.",
+    )
     new_cmd.set_defaults(func=_cmd_new)
 
     return parser

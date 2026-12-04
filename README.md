@@ -59,6 +59,8 @@ uv run shetabpy build --scan examples.production_app
 uv run shetabpy start --workers 2
 ```
 
+If you are developing against an unpublished local `ShetabPy` checkout, running `uv run shetabpy new my-api` from inside the repository automatically adds `[tool.uv.sources]` (`path = ".."`, `editable = true`) to `my-api/pyproject.toml`. If scaffolding outside the repo, pass `--shetabpy-path ../ShetabPy` (relative path).
+
 If you want SQLAlchemy async + Alembic database helpers in a consumer project:
 
 ```bash
