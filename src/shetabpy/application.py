@@ -1,4 +1,4 @@
-"""ShetabPy ASGI application entrypoint, DI lifecycle wiring, and request dispatch."""
+"""ShetabPy ASGI application entrypoint, middleware pipeline, DI, and exception dispatch."""
 
 from __future__ import annotations
 
@@ -31,6 +31,14 @@ from shetabpy.core.lifecycle import LifecycleHook, LifecycleManager
 from shetabpy.core.metadata import RouteDefinition
 from shetabpy.di.container import DIContainer, OverrideHandle
 from shetabpy.exceptions import HTTPException, RouteValidationError, serialize_error
+from shetabpy.http.middleware import Middleware, build_middleware_chain
+from shetabpy.http.security import (
+    CORSConfig,
+    SecurityHeadersConfig,
+    body_size_limit_middleware,
+    cors_middleware,
+    security_headers_middleware,
+)
 from shetabpy.logging import configure_logging
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
@@ -39,7 +47,7 @@ ExceptionHandler = Callable[[HTTPScope, Exception, Send], Awaitable[None]]
 
 
 class Shetab:
-    """Core ASGI 3.0 application container with isolated per-instance state and DI."""
+    """Core ASGI 3.0 application container with isolated per-instance state, DI, and middleware."""
 
     def __init__(
         self,
@@ -54,6 +62,9 @@ class Shetab:
         services: Sequence[type[object]] | None = None,
         providers: Sequence[Callable[..., object]] | None = None,
         container: DIContainer | None = None,
+        middlewares: Sequence[Middleware] | None = None,
+        cors: CORSConfig | None = None,
+        security_headers: SecurityHeadersConfig | None = None,
         auto_discover: bool = True,
     ) -> None:
         if config is None:
@@ -78,6 +89,9 @@ class Shetab:
         self._services: list[type[object]] = list(services or ())
         self._providers: list[Callable[..., object]] = list(providers or ())
         self._scan_modules: tuple[str, ...] = tuple(scan or ())
+        self._middlewares: list[Middleware] = list(middlewares or ())
+        self._cors_config: CORSConfig | None = cors
+        self._security_headers_config: SecurityHeadersConfig | None = security_headers
         self._compiled: CompiledApplication | None = None
         self.container: DIContainer = container if container is not None else DIContainer()
         if self.container.graph.get(ShetabConfig) is None:
@@ -112,6 +126,29 @@ class Shetab:
                 self._providers.extend(discovered.providers)
             self._recompile_routes()
 
+        self._pipeline: HTTPHandler = self._build_pipeline()
+
+    def _build_pipeline(self) -> HTTPHandler:
+        inner_chain: list[Middleware] = [
+            body_size_limit_middleware(self.config.max_request_body_bytes),
+            *self._middlewares,
+        ]
+        wrapped_handler = build_middleware_chain(self._http_handler, inner_chain)
+
+        async def _error_boundary(scope: HTTPScope, receive: Receive, send: Send) -> None:
+            try:
+                await wrapped_handler(scope, receive, send)
+            except Exception as exc:
+                request_id = extract_header(scope, b"x-request-id") or "-"
+                await self._handle_exception(scope, exc, send, request_id)
+
+        outer_chain: list[Middleware] = []
+        if self._cors_config is not None:
+            outer_chain.append(cors_middleware(self._cors_config))
+        if self._security_headers_config is not None:
+            outer_chain.append(security_headers_middleware(self._security_headers_config))
+        return build_middleware_chain(_error_boundary, outer_chain)
+
     def _recompile_routes(self) -> None:
         registry, di_graph = build_application_components(
             scan=self._scan_modules,
@@ -143,6 +180,14 @@ class Shetab:
             return ()
         return self._compiled.registry.routes
 
+    def add_middleware(self, middleware: Middleware) -> Middleware:
+        """Register an ASGI middleware and rebuild the precomputed pipeline before startup."""
+        if self.lifecycle.state == "running":
+            raise RouteValidationError("Cannot add middleware while the application is running.")
+        self._middlewares.append(middleware)
+        self._pipeline = self._build_pipeline()
+        return middleware
+
     def override(self, token: object, replacement: object) -> OverrideHandle:
         """Override a DI token on this application instance (for isolated testing)."""
         return self.container.override(token, replacement)
@@ -163,6 +208,7 @@ class Shetab:
             )
         self._services.append(service_cls)
         self._recompile_routes()
+        self._pipeline = self._build_pipeline()
         return service_cls
 
     def add_provider(self, provider_fn: Callable[..., object]) -> Callable[..., object]:
@@ -177,6 +223,7 @@ class Shetab:
             )
         self._providers.append(provider_fn)
         self._recompile_routes()
+        self._pipeline = self._build_pipeline()
         return provider_fn
 
     def add_route(self, handler: Callable[..., object]) -> Callable[..., object]:
@@ -189,6 +236,7 @@ class Shetab:
             raise RouteValidationError("Cannot modify routes while the application is running.")
         self._functions.append(handler)
         self._recompile_routes()
+        self._pipeline = self._build_pipeline()
         return handler
 
     def include_router(self, router: Router) -> None:
@@ -201,6 +249,7 @@ class Shetab:
             raise RouteValidationError("Cannot modify routes while the application is running.")
         self._routers.append(router)
         self._recompile_routes()
+        self._pipeline = self._build_pipeline()
 
     def on_startup(self, hook: LifecycleHook) -> LifecycleHook:
         """Register an application startup hook (executed in FIFO order)."""
@@ -215,6 +264,7 @@ class Shetab:
         self._explicit_http_handler = True
         self._compiled = None
         self._http_handler = handler
+        self._pipeline = self._build_pipeline()
         return handler
 
     def exception_handler[TExc: Exception](
@@ -284,7 +334,7 @@ class Shetab:
         )
         with request_context_scope(context):
             try:
-                await self._http_handler(scope, receive, send)
+                await self._pipeline(scope, receive, send)
             except Exception as exc:
                 await self._handle_exception(scope, exc, send, request_id)
 

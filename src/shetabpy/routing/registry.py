@@ -14,6 +14,9 @@ from pydantic import BaseModel, TypeAdapter
 from shetabpy.core.metadata import ParamSpec, RouteDefinition, RouteMetadata
 from shetabpy.di.scopes import extract_inject_type
 from shetabpy.exceptions import DuplicateRouteError, RouteValidationError
+from shetabpy.http.params import Cookie, Form, Header
+from shetabpy.http.request import Request
+from shetabpy.http.response import Response
 from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.matching import (
     RouteMatcher,
@@ -62,6 +65,23 @@ def _is_optional_scalar(annotation: object) -> tuple[bool, type[object] | None]:
 def _is_body_model(annotation: object) -> bool:
     unwrapped = _unwrap_annotated(annotation)
     return isinstance(unwrapped, type) and issubclass(unwrapped, BaseModel)
+
+
+def _is_response_type(annotation: object) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, Response)
+
+
+def _extract_http_marker(annotation: object) -> tuple[Header | Cookie | Form | None, object]:
+    current = annotation
+    while get_origin(current) is Annotated:
+        args = get_args(current)
+        if not args:
+            break
+        for meta in args[1:]:
+            if isinstance(meta, (Header, Cookie, Form)):
+                return (meta, args[0])
+        current = args[0]
+    return (None, annotation)
 
 
 def _relative_source_file(handler: Callable[..., object]) -> str | None:
@@ -166,7 +186,11 @@ def build_route_definition(
     path_specs_by_name: dict[str, ParamSpec] = {}
     query_specs: list[ParamSpec] = []
     di_specs: list[ParamSpec] = []
+    header_specs: list[ParamSpec] = []
+    cookie_specs: list[ParamSpec] = []
+    request_spec: ParamSpec | None = None
     body_spec: ParamSpec | None = None
+    form_spec: ParamSpec | None = None
 
     for param in params:
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
@@ -184,12 +208,14 @@ def build_route_definition(
         has_default = param.default is not inspect.Parameter.empty
         default_val = param.default if has_default else None
         is_inject, di_token = extract_inject_type(annotation)
+        http_marker, marker_inner = _extract_http_marker(annotation)
+        unwrapped_ann = _unwrap_annotated(annotation)
 
         if param.name in path_param_set:
-            if is_inject:
+            if is_inject or http_marker is not None or unwrapped_ann is Request:
                 raise RouteValidationError(
                     f"Path parameter {param.name!r} in {metadata.method} {normalized_path!r} "
-                    "cannot be annotated with Inject[T]."
+                    "cannot be annotated with Inject[T], Request, Header, Cookie, or Form."
                 )
             if not _is_supported_scalar(annotation):
                 raise RouteValidationError(
@@ -199,10 +225,22 @@ def build_route_definition(
             path_specs_by_name[param.name] = ParamSpec(
                 name=param.name,
                 kind="path",
-                annotation=_unwrap_annotated(annotation),
+                annotation=unwrapped_ann,
                 required=True,
                 has_default=has_default,
                 default=default_val,
+            )
+        elif unwrapped_ann is Request:
+            if request_spec is not None:
+                raise RouteValidationError(
+                    f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
+                    "declares multiple Request parameters."
+                )
+            request_spec = ParamSpec(
+                name=param.name,
+                kind="request",
+                annotation=Request,
+                required=True,
             )
         elif is_inject:
             di_specs.append(
@@ -215,21 +253,87 @@ def build_route_definition(
                     default=default_val,
                 )
             )
+        elif isinstance(http_marker, Header):
+            ok, scalar_type = _is_optional_scalar(marker_inner)
+            if not ok or scalar_type is None:
+                raise RouteValidationError(
+                    f"Header parameter {param.name!r} in {metadata.method} {normalized_path!r} "
+                    f"has unsupported type {marker_inner!r}."
+                )
+            unwrapped_inner = _unwrap_annotated(marker_inner)
+            allows_none = get_origin(unwrapped_inner) in (Union, UnionType)
+            header_alias = (http_marker.alias or param.name.replace("_", "-")).lower()
+            header_specs.append(
+                ParamSpec(
+                    name=param.name,
+                    kind="header",
+                    annotation=scalar_type,
+                    required=not has_default and not allows_none,
+                    has_default=has_default,
+                    default=default_val,
+                    alias=header_alias,
+                )
+            )
+        elif isinstance(http_marker, Cookie):
+            ok, scalar_type = _is_optional_scalar(marker_inner)
+            if not ok or scalar_type is None:
+                raise RouteValidationError(
+                    f"Cookie parameter {param.name!r} in {metadata.method} {normalized_path!r} "
+                    f"has unsupported type {marker_inner!r}."
+                )
+            unwrapped_inner = _unwrap_annotated(marker_inner)
+            allows_none = get_origin(unwrapped_inner) in (Union, UnionType)
+            cookie_alias = http_marker.alias or param.name
+            cookie_specs.append(
+                ParamSpec(
+                    name=param.name,
+                    kind="cookie",
+                    annotation=scalar_type,
+                    required=not has_default and not allows_none,
+                    has_default=has_default,
+                    default=default_val,
+                    alias=cookie_alias,
+                )
+            )
+        elif isinstance(http_marker, Form):
+            if metadata.method in {"GET", "DELETE"}:
+                raise RouteValidationError(
+                    f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
+                    f"cannot declare a form body parameter {param.name!r}."
+                )
+            if form_spec is not None or body_spec is not None:
+                raise RouteValidationError(
+                    f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
+                    "cannot combine multiple body/form parameters."
+                )
+            if not _is_body_model(marker_inner):
+                raise RouteValidationError(
+                    f"Form parameter {param.name!r} in {metadata.method} {normalized_path!r} "
+                    "must be a Pydantic BaseModel subclass."
+                )
+            form_spec = ParamSpec(
+                name=param.name,
+                kind="form",
+                annotation=_unwrap_annotated(marker_inner),
+                required=not has_default,
+                has_default=has_default,
+                default=default_val,
+            )
         elif _is_body_model(annotation):
             if metadata.method in {"GET", "DELETE"}:
                 raise RouteValidationError(
                     f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
                     f"cannot declare a request body parameter {param.name!r}."
                 )
-            if body_spec is not None:
+            if body_spec is not None or form_spec is not None:
                 raise RouteValidationError(
                     f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
-                    f"declares multiple request body parameters."
+                    "declares multiple request body/form parameters."
                 )
             body_spec = ParamSpec(
                 name=param.name,
                 kind="body",
-                annotation=_unwrap_annotated(annotation),
+                annotation=unwrapped_ann,
                 required=not has_default,
                 has_default=has_default,
                 default=default_val,
@@ -264,7 +368,12 @@ def build_route_definition(
     ordered_path_specs = tuple(path_specs_by_name[name] for name in path_param_names)
 
     return_annotation: object = hints.get("return", inspect.Signature.empty)
-    if return_annotation is not inspect.Signature.empty and return_annotation is not type(None):
+    is_response_return = _is_response_type(return_annotation)
+    if (
+        return_annotation is not inspect.Signature.empty
+        and return_annotation is not type(None)
+        and not is_response_return
+    ):
         try:
             TypeAdapter(cast("type[object]", return_annotation))
         except Exception as exc:
@@ -298,6 +407,10 @@ def build_route_definition(
         return_annotation=return_annotation,
         di_params=tuple(di_specs),
         controller_di_params=controller_di_params,
+        request_param=request_spec,
+        header_params=tuple(header_specs),
+        cookie_params=tuple(cookie_specs),
+        form_param=form_spec,
         controller_cls=controller_cls,
         source_file=_relative_source_file(handler),
     )

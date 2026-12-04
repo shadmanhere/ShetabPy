@@ -48,9 +48,16 @@ Before Phase 1 implementation, the repository contained:
 - `shetabpy.di.container`: Instance-scoped `DIContainer`, `RequestScope` (`AsyncExitStack` LIFO teardown with `throw`/`athrow` exception propagation), and persistent/context-managed `app.override(...)` test overrides.
 - Integration with `shetabpy.routing.registry` (route + `@Controller` constructor `Inject[T]` support), `shetabpy.core.discovery`, `shetabpy.core.compiler` (in-memory + AOT `.shetab/compiled_app.py` and `manifest.json` DI wiring), `Shetab`, and `shetabpy check`/`build`.
 
-## 6. Remaining Phases Roadmap
+## 6. Phase 4 Implemented Scope
 
-- **Phase 4:** Full `Request`/`Response` abstractions, Pydantic v2 `TypeAdapter` validation, async middleware, and core security defaults.
+- `shetabpy.http.headers`: Case-insensitive `Headers`, multi-value `MutableHeaders`, cookie parsing (`parse_cookies`), and `format_set_cookie` with secure defaults (`Secure`, `HttpOnly`, `SameSite=Lax`) and CR/LF injection prevention.
+- `shetabpy.http.params`: Typed `Header`, `Cookie`, and `Form` `Annotated` markers integrated into `shetabpy.routing.registry` and `shetabpy.core.compiler` (including AOT `.shetab/compiled_app.py` codegen).
+- `shetabpy.http.request` & `shetabpy.http.response`: Lean raw ASGI 3.0 `Request` (`body`, `text`, `json`, `form`, `cookies`, `headers`, `query_params`) and `Response` subclasses (`JSONResponse`, `PlainTextResponse`, `HTMLResponse`, `RedirectResponse`, `StreamingResponse` with `asyncio.to_thread` sync iterator offloading).
+- `shetabpy.http.middleware` & `shetabpy.http.security`: Precomputed onion middleware pipeline (`build_middleware_chain`), `cors_middleware`, `security_headers_middleware`, `body_size_limit_middleware`, and auth/authz extension hooks (`AuthBackend`, `AuthIdentity`, `auth_middleware`, `require_auth`).
+- `shetabpy.application.Shetab`: Precomputed pipeline wrapping error handling inside CORS and security headers so error responses also carry configured security/CORS headers.
+
+## 7. Remaining Phases Roadmap
+
 - **Phase 5:** SQLAlchemy 2.x async engine/session providers and Alembic integration.
 - **Phase 6:** TypeScript definitions and static OpenAPI JSON (`shetabpy generate types`).
 - **Phase 7:** Persistent Worker + Ephemeral/Serverless adapters, `/healthz` & `/readyz`, Docker template, `shetabpy dev`/`start`, and comparative benchmarks.

@@ -151,3 +151,25 @@ async def test_di_overrides_and_containers_are_isolated_per_app_instance() -> No
 
     assert resp_a.json() == {"val": "fake-a"}
     assert resp_b.json() == {"val": "real"}
+
+
+async def test_middleware_pipeline_is_precomputed_not_rebuilt_per_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @GET("/ping")
+    async def ping() -> dict[str, bool]:
+        return {"ok": True}
+
+    app = Shetab(routes=[ping], auto_discover=False)
+
+    def forbidden_rebuild() -> object:
+        raise AssertionError("Middleware pipeline must not be rebuilt during requests.")
+
+    monkeypatch.setattr(app, "_build_pipeline", forbidden_rebuild)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.get("/ping")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}

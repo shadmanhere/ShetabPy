@@ -23,6 +23,9 @@ from shetabpy.di.container import DIContainer
 from shetabpy.di.providers import token_label
 from shetabpy.di.resolver import DependencyGraph
 from shetabpy.exceptions import CompilationError, HTTPException
+from shetabpy.http.headers import Headers, parse_cookies
+from shetabpy.http.request import Request
+from shetabpy.http.response import Response
 from shetabpy.routing.matching import RouteMatcher
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
@@ -93,6 +96,26 @@ def parse_query_params(scope: HTTPScope) -> dict[str, list[str]]:
     if not raw_qs:
         return {}
     return parse_qs(raw_qs.decode("latin-1"), keep_blank_values=True)
+
+
+def parse_header_map(scope: HTTPScope) -> Headers:
+    """Build a case-insensitive Headers view over an ASGI HTTPScope."""
+    return Headers(scope.get("headers", ()))
+
+
+def parse_cookie_map(scope: HTTPScope) -> dict[str, str]:
+    """Parse cookies from an ASGI HTTPScope."""
+    return parse_cookies(parse_header_map(scope).get("cookie"))
+
+
+async def read_form_body(
+    scope: HTTPScope,
+    receive: Receive,
+    *,
+    max_bytes: int = 1_048_576,
+) -> dict[str, str]:
+    """Read and parse a URL-encoded form body using Request."""
+    return await Request(scope, receive, max_body_bytes=max_bytes).form()
 
 
 async def read_request_body(receive: Receive, *, max_bytes: int = 1_048_576) -> bytes:
@@ -254,6 +277,10 @@ class CompiledApplication:
     http_handler: HTTPHandler
 
 
+def _is_response_type(annotation: object) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, Response)
+
+
 def _build_specialized_route_handler(
     route_def: RouteDefinition,
     *,
@@ -286,15 +313,26 @@ def _build_specialized_route_handler(
         if route_def.body_param is not None
         else None
     )
+    form_adapter: TypeAdapter[object] | None = (
+        TypeAdapter(cast("type[object]", route_def.form_param.annotation))
+        if route_def.form_param is not None
+        else None
+    )
+    returns_response = _is_response_type(route_def.return_annotation)
     response_adapter: TypeAdapter[object] | None = (
         TypeAdapter(cast("type[object]", route_def.return_annotation))
         if route_def.return_annotation is not inspect.Signature.empty
         and route_def.return_annotation is not NoneType
+        and not returns_response
         else None
     )
     fallback_adapter: TypeAdapter[object] = TypeAdapter(object)
     path_params_spec = route_def.path_params
     query_params_spec = route_def.query_params
+    header_params_spec = route_def.header_params
+    cookie_params_spec = route_def.cookie_params
+    request_param_spec = route_def.request_param
+    form_param_spec = route_def.form_param
     di_params_spec = route_def.di_params
     ctrl_di_params_spec = route_def.controller_di_params
     controller_cls = route_def.controller_cls
@@ -328,6 +366,74 @@ def _build_specialized_route_handler(
                     kwargs[q_spec.name] = q_spec.default if q_spec.has_default else None
                 else:
                     kwargs[q_spec.name] = coerce_scalar(values[-1], q_spec.annotation, q_spec.name)
+
+        if header_params_spec:
+            header_map = parse_header_map(scope)
+            for h_spec in header_params_spec:
+                header_key = h_spec.alias or h_spec.name
+                raw_header = header_map.get(header_key)
+                if raw_header is None:
+                    if h_spec.required:
+                        raise HTTPException(
+                            422,
+                            f"Missing required header {header_key!r}.",
+                            error_code="validation_error",
+                        )
+                    kwargs[h_spec.name] = h_spec.default if h_spec.has_default else None
+                else:
+                    kwargs[h_spec.name] = coerce_scalar(raw_header, h_spec.annotation, header_key)
+
+        if cookie_params_spec:
+            cookie_map = parse_cookie_map(scope)
+            for c_spec in cookie_params_spec:
+                cookie_key = c_spec.alias or c_spec.name
+                raw_cookie = cookie_map.get(cookie_key)
+                if raw_cookie is None:
+                    if c_spec.required:
+                        raise HTTPException(
+                            422,
+                            f"Missing required cookie {cookie_key!r}.",
+                            error_code="validation_error",
+                        )
+                    kwargs[c_spec.name] = c_spec.default if c_spec.has_default else None
+                else:
+                    kwargs[c_spec.name] = coerce_scalar(raw_cookie, c_spec.annotation, cookie_key)
+
+        req_obj: Request | None = None
+        if request_param_spec is not None:
+            req_obj = Request(
+                scope,
+                receive,
+                path_params=path_params,
+                max_body_bytes=max_body_bytes,
+            )
+            kwargs[request_param_spec.name] = req_obj
+
+        if form_param_spec is not None and form_adapter is not None:
+            form_req = req_obj or Request(scope, receive, max_body_bytes=max_body_bytes)
+            form_data = await form_req.form()
+            if not form_data and form_param_spec.required:
+                try:
+                    kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
+                except ValidationError as exc:
+                    raise HTTPException(
+                        422,
+                        f"Form validation failed: {exc.errors()[0]['msg']}",
+                        error_code="validation_error",
+                    ) from exc
+            elif not form_data:
+                kwargs[form_param_spec.name] = (
+                    form_param_spec.default if form_param_spec.has_default else None
+                )
+            else:
+                try:
+                    kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
+                except ValidationError as exc:
+                    raise HTTPException(
+                        422,
+                        f"Form validation failed: {exc.errors()[0]['msg']}",
+                        error_code="validation_error",
+                    ) from exc
 
         if body_param_spec is not None and body_adapter is not None:
             raw_body = await read_request_body(receive, max_bytes=max_body_bytes)
@@ -367,11 +473,15 @@ def _build_specialized_route_handler(
                 result = await cast("Awaitable[object]", raw_callable(**kwargs))
             else:
                 result = await asyncio.to_thread(raw_callable, **kwargs)
+            if isinstance(result, Response):
+                await result(scope, receive, send)
+                return
             encoded = adapter.dump_json(result)
             await send_json_bytes(send, status_code, encoded)
             return
 
         assert container is not None
+        encoded: bytes | None = None
         async with container.create_request_scope() as req_scope:
             target_callable = raw_callable
             if has_ctrl_di and controller_cls is not None:
@@ -388,6 +498,9 @@ def _build_specialized_route_handler(
                 result = await cast("Awaitable[object]", target_callable(**kwargs))
             else:
                 result = await asyncio.to_thread(target_callable, **kwargs)
+            if isinstance(result, Response):
+                await result(scope, receive, send)
+                return
             encoded = adapter.dump_json(result)
 
         await send_json_bytes(send, status_code, encoded)
@@ -565,9 +678,13 @@ def render_compiled_app_source(
         "    coerce_float,",
         "    coerce_int,",
         "    coerce_uuid,",
+        "    parse_cookie_map,",
+        "    parse_header_map,",
         "    parse_query_params,",
         "    read_request_body,",
         ")",
+        "from shetabpy.http.request import Request",
+        "from shetabpy.http.response import Response",
     ]
     if has_di:
         lines.append("from shetabpy.di import DIContainer, DependencyGraph")
@@ -646,18 +763,32 @@ def render_compiled_app_source(
                 f"TypeAdapter({body_type_expr})"
             )
 
-        resp_adapter_name = f"_RESP_ADAPTER_{idx}"
-        if (
-            route_def.return_annotation is not inspect.Signature.empty
-            and route_def.return_annotation is not NoneType
-        ):
-            resp_type_expr = _render_type_expr(route_def.return_annotation, imports)
+        form_adapter_name: str | None = None
+        if route_def.form_param is not None:
+            form_adapter_name = f"_FORM_ADAPTER_{idx}"
+            form_type_expr = _render_type_expr(route_def.form_param.annotation, imports)
             adapter_lines.append(
-                f"{resp_adapter_name}: TypeAdapter[{resp_type_expr}] = "
-                f"TypeAdapter({resp_type_expr})"
+                f"{form_adapter_name}: TypeAdapter[{form_type_expr}] = "
+                f"TypeAdapter({form_type_expr})"
             )
-        else:
-            adapter_lines.append(f"{resp_adapter_name}: TypeAdapter[object] = TypeAdapter(object)")
+
+        returns_response = _is_response_type(route_def.return_annotation)
+        resp_adapter_name: str | None = None
+        if not returns_response:
+            resp_adapter_name = f"_RESP_ADAPTER_{idx}"
+            if (
+                route_def.return_annotation is not inspect.Signature.empty
+                and route_def.return_annotation is not NoneType
+            ):
+                resp_type_expr = _render_type_expr(route_def.return_annotation, imports)
+                adapter_lines.append(
+                    f"{resp_adapter_name}: TypeAdapter[{resp_type_expr}] = "
+                    f"TypeAdapter({resp_type_expr})"
+                )
+            else:
+                adapter_lines.append(
+                    f"{resp_adapter_name}: TypeAdapter[object] = TypeAdapter(object)"
+                )
 
         fn_name = f"_route_{idx}"
         indent = "    " if not has_di else "        "
@@ -699,6 +830,85 @@ def render_compiled_app_source(
                 coerced_q = _scalar_coercer_expr(q_spec, f"{q_vals}[-1]")
                 handler_lines.append(f"{indent}    {q_var} = {coerced_q}")
                 call_args.append(f"{q_spec.name}={q_var}")
+
+        if route_def.header_params:
+            handler_lines.append(f"{indent}_headers = parse_header_map(scope)")
+            for h_idx, h_spec in enumerate(route_def.header_params):
+                h_key = h_spec.alias or h_spec.name
+                h_raw = f"_hraw_{h_idx}"
+                h_var = f"_h_{h_idx}"
+                handler_lines.append(f"{indent}{h_raw} = _headers.get({h_key!r})")
+                handler_lines.append(f"{indent}if {h_raw} is None:")
+                if h_spec.required:
+                    msg = repr(f"Missing required header {h_key!r}.")
+                    handler_lines.append(
+                        f"{indent}    raise HTTPException("
+                        f"422, {msg}, error_code='validation_error')"
+                    )
+                else:
+                    default_expr = repr(h_spec.default) if h_spec.has_default else "None"
+                    handler_lines.append(f"{indent}    {h_var} = {default_expr}")
+                handler_lines.append(f"{indent}else:")
+                coerced_h = _scalar_coercer_expr(h_spec, h_raw)
+                handler_lines.append(f"{indent}    {h_var} = {coerced_h}")
+                call_args.append(f"{h_spec.name}={h_var}")
+
+        if route_def.cookie_params:
+            handler_lines.append(f"{indent}_cookies = parse_cookie_map(scope)")
+            for c_idx, c_spec in enumerate(route_def.cookie_params):
+                c_key = c_spec.alias or c_spec.name
+                c_raw = f"_craw_{c_idx}"
+                c_var = f"_c_{c_idx}"
+                handler_lines.append(f"{indent}{c_raw} = _cookies.get({c_key!r})")
+                handler_lines.append(f"{indent}if {c_raw} is None:")
+                if c_spec.required:
+                    msg = repr(f"Missing required cookie {c_key!r}.")
+                    handler_lines.append(
+                        f"{indent}    raise HTTPException("
+                        f"422, {msg}, error_code='validation_error')"
+                    )
+                else:
+                    default_expr = repr(c_spec.default) if c_spec.has_default else "None"
+                    handler_lines.append(f"{indent}    {c_var} = {default_expr}")
+                handler_lines.append(f"{indent}else:")
+                coerced_c = _scalar_coercer_expr(c_spec, c_raw)
+                handler_lines.append(f"{indent}    {c_var} = {coerced_c}")
+                call_args.append(f"{c_spec.name}={c_var}")
+
+        if route_def.request_param is not None:
+            handler_lines.append(
+                f"{indent}_req_obj = Request(scope, receive, "
+                f"path_params=path_params, max_body_bytes={max_body_bytes})"
+            )
+            call_args.append(f"{route_def.request_param.name}=_req_obj")
+
+        if route_def.form_param is not None and form_adapter_name is not None:
+            f_spec = route_def.form_param
+            if route_def.request_param is not None:
+                handler_lines.append(f"{indent}_form_data = await _req_obj.form()")
+            else:
+                handler_lines.append(
+                    f"{indent}_form_data = await Request("
+                    f"scope, receive, max_body_bytes={max_body_bytes}).form()"
+                )
+            form_err = "f\"Form validation failed: {exc.errors()[0]['msg']}\""
+            default_form_expr = repr(f_spec.default) if f_spec.has_default else "None"
+            handler_lines.extend(
+                [
+                    f"{indent}if not _form_data and not {f_spec.required!r}:",
+                    f"{indent}    _form_val = {default_form_expr}",
+                    f"{indent}else:",
+                    f"{indent}    try:",
+                    f"{indent}        _form_val = {form_adapter_name}.validate_python(_form_data)",
+                    f"{indent}    except ValidationError as exc:",
+                    f"{indent}        raise HTTPException(",
+                    f"{indent}            422,",
+                    f"{indent}            {form_err},",
+                    f'{indent}            error_code="validation_error",',
+                    f"{indent}        ) from exc",
+                ]
+            )
+            call_args.append(f"{f_spec.name}=_form_val")
 
         if route_def.body_param is not None and body_adapter_name is not None:
             b_spec = route_def.body_param
@@ -764,10 +974,24 @@ def render_compiled_app_source(
                     + (f", {joined_args}" if joined_args else "")
                     + ")"
                 )
-            handler_lines.append(f"{inner}_encoded = {resp_adapter_name}.dump_json(_result)")
-            handler_lines.append(
-                f"{indent}await send_json_bytes(send, {route_def.status_code}, _encoded)"
-            )
+            if returns_response or resp_adapter_name is None:
+                handler_lines.append(
+                    f"{inner}await cast('Response', _result)(scope, receive, send)"
+                )
+                handler_lines.append(f"{inner}return")
+            else:
+                handler_lines.extend(
+                    [
+                        f"{inner}if isinstance(_result, Response):",
+                        f"{inner}    await _result(scope, receive, send)",
+                        f"{inner}    return",
+                        f"{inner}_encoded = {resp_adapter_name}.dump_json(_result)",
+                    ]
+                )
+            if not returns_response and resp_adapter_name is not None:
+                handler_lines.append(
+                    f"{indent}await send_json_bytes(send, {route_def.status_code}, _encoded)"
+                )
             handler_lines.append("")
         else:
             joined_args = ", ".join(call_args)
@@ -782,13 +1006,24 @@ def render_compiled_app_source(
                     + (f", {joined_args}" if joined_args else "")
                     + ")"
                 )
-            handler_lines.extend(
-                [
-                    f"{indent}_encoded = {resp_adapter_name}.dump_json(_result)",
-                    f"{indent}await send_json_bytes(send, {route_def.status_code}, _encoded)",
-                    "",
-                ]
-            )
+            if returns_response or resp_adapter_name is None:
+                handler_lines.extend(
+                    [
+                        f"{indent}await cast('Response', _result)(scope, receive, send)",
+                        "",
+                    ]
+                )
+            else:
+                handler_lines.extend(
+                    [
+                        f"{indent}if isinstance(_result, Response):",
+                        f"{indent}    await _result(scope, receive, send)",
+                        f"{indent}    return",
+                        f"{indent}_encoded = {resp_adapter_name}.dump_json(_result)",
+                        f"{indent}await send_json_bytes(send, {route_def.status_code}, _encoded)",
+                        "",
+                    ]
+                )
 
         matcher_lines.append(
             f"{'    ' if has_di else ''}matcher.add("
