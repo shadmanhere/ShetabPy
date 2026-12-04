@@ -1,0 +1,84 @@
+"""Integration tests for the `shetabpy` CLI (`build`, `check`, `routes`)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from shetabpy.cli.main import main
+
+
+def _create_cli_app_module(root: Path, mod_name: str, *, duplicate: bool = False) -> None:
+    dup_block = (
+        "\n@GET('/users/{other_id}')\nasync def dup(other_id: int) -> dict[str, int]:\n"
+        "    return {'id': other_id}\n"
+        if duplicate
+        else ""
+    )
+    (root / f"{mod_name}.py").write_text(
+        f"""from __future__ import annotations
+
+from shetabpy import GET
+
+
+@GET("/users/{{user_id}}")
+async def get_user(user_id: int) -> dict[str, int]:
+    return {{"id": user_id}}
+{dup_block}""",
+        encoding="utf-8",
+    )
+
+
+def test_cli_check_routes_and_build_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod_name = "cli_ok_app"
+    _create_cli_app_module(tmp_path, mod_name)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    sys.modules.pop(mod_name, None)
+
+    rc_check = main(["check", "--scan", mod_name])
+    assert rc_check == 0
+    assert "Check passed: 1 route(s)" in capsys.readouterr().out
+
+    rc_routes_text = main(["routes", "--scan", mod_name])
+    assert rc_routes_text == 0
+    table_out = capsys.readouterr().out
+    assert "/users/{user_id}" in table_out
+    assert "GET" in table_out
+
+    rc_routes_json = main(["routes", "--scan", mod_name, "--json"])
+    assert rc_routes_json == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert len(parsed) == 1
+    assert parsed[0]["path"] == "/users/{user_id}"
+
+    rc_build = main(["build", "--scan", mod_name, "--output", ".shetab"])
+    assert rc_build == 0
+    build_out = capsys.readouterr().out
+    assert ".shetab/compiled_app.py" in build_out
+    assert (tmp_path / ".shetab" / "compiled_app.py").is_file()
+    assert (tmp_path / ".shetab" / "manifest.json").is_file()
+
+
+def test_cli_check_fails_on_duplicate_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod_name = "cli_dup_app"
+    _create_cli_app_module(tmp_path, mod_name, duplicate=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    sys.modules.pop(mod_name, None)
+
+    rc = main(["check", "--scan", mod_name])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Duplicate route" in err

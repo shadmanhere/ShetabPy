@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from types import TracebackType
 from uuid import uuid4
 
@@ -20,17 +20,17 @@ from shetabpy.core.asgi import (
     is_lifespan_scope,
     send_json_bytes,
 )
+from shetabpy.core.compiler import CompiledApplication, build_registry, compile_registry
 from shetabpy.core.context import AppState, RequestContext, request_context_scope
+from shetabpy.core.discovery import discover_caller_module
 from shetabpy.core.lifecycle import LifecycleHook, LifecycleManager
-from shetabpy.exceptions import HTTPException, serialize_error
+from shetabpy.core.metadata import RouteDefinition
+from shetabpy.exceptions import HTTPException, RouteValidationError, serialize_error
 from shetabpy.logging import configure_logging
+from shetabpy.routing.registry import RouteRegistry
+from shetabpy.routing.router import Router
 
 ExceptionHandler = Callable[[HTTPScope, Exception, Send], Awaitable[None]]
-
-
-async def _default_http_handler(scope: HTTPScope, receive: Receive, send: Send) -> None:
-    del scope, receive, send
-    raise HTTPException(status_code=404, detail="Not Found", error_code="not_found")
 
 
 class Shetab:
@@ -42,6 +42,11 @@ class Shetab:
         config: ShetabConfig | None = None,
         debug: bool | None = None,
         http_handler: HTTPHandler | None = None,
+        scan: Sequence[str] | None = None,
+        routes: Sequence[Callable[..., object]] | None = None,
+        routers: Sequence[Router] | None = None,
+        controllers: Sequence[type[object]] | None = None,
+        auto_discover: bool = True,
     ) -> None:
         if config is None:
             resolved_config = ShetabConfig(debug=debug) if debug is not None else ShetabConfig()
@@ -58,9 +63,74 @@ class Shetab:
         self.lifecycle: LifecycleManager = LifecycleManager()
         self.state: AppState = AppState()
         self._exception_handlers: dict[type[Exception], ExceptionHandler] = {}
-        self._http_handler: HTTPHandler = (
-            http_handler if http_handler is not None else _default_http_handler
+        self._explicit_http_handler: bool = http_handler is not None
+        self._functions: list[Callable[..., object]] = list(routes or ())
+        self._controllers: list[type[object]] = list(controllers or ())
+        self._routers: list[Router] = list(routers or ())
+        self._scan_modules: tuple[str, ...] = tuple(scan or ())
+        self._compiled: CompiledApplication | None = None
+
+        if http_handler is not None:
+            self._http_handler: HTTPHandler = http_handler
+        else:
+            has_explicit_inputs = bool(
+                self._scan_modules or self._functions or self._controllers or self._routers
+            )
+            if not has_explicit_inputs and auto_discover:
+                discovered = discover_caller_module()
+                self._functions.extend(discovered.functions)
+                self._controllers.extend(discovered.controllers)
+                self._routers.extend(discovered.routers)
+            self._recompile_routes()
+
+    def _recompile_routes(self) -> None:
+        registry = build_registry(
+            scan=self._scan_modules,
+            functions=self._functions,
+            controllers=self._controllers,
+            routers=self._routers,
         )
+        compiled = compile_registry(
+            registry,
+            max_body_bytes=self.config.max_request_body_bytes,
+        )
+        self._compiled = compiled
+        self._http_handler = compiled.http_handler
+
+    @property
+    def registry(self) -> RouteRegistry | None:
+        """Return the compiled RouteRegistry if route compilation is active."""
+        return self._compiled.registry if self._compiled is not None else None
+
+    @property
+    def routes(self) -> tuple[RouteDefinition, ...]:
+        """Return the compiled, deterministically sorted route definitions."""
+        if self._compiled is None:
+            return ()
+        return self._compiled.registry.routes
+
+    def add_route(self, handler: Callable[..., object]) -> Callable[..., object]:
+        """Register an additional decorated route handler before startup."""
+        if self._explicit_http_handler:
+            raise RouteValidationError(
+                "Cannot call add_route() when a custom http_handler was explicitly provided."
+            )
+        if self.lifecycle.state == "running":
+            raise RouteValidationError("Cannot modify routes while the application is running.")
+        self._functions.append(handler)
+        self._recompile_routes()
+        return handler
+
+    def include_router(self, router: Router) -> None:
+        """Mount a Router onto this application before startup."""
+        if self._explicit_http_handler:
+            raise RouteValidationError(
+                "Cannot call include_router() when a custom http_handler was explicitly provided."
+            )
+        if self.lifecycle.state == "running":
+            raise RouteValidationError("Cannot modify routes while the application is running.")
+        self._routers.append(router)
+        self._recompile_routes()
 
     def on_startup(self, hook: LifecycleHook) -> LifecycleHook:
         """Register an application startup hook (executed in FIFO order)."""
@@ -72,6 +142,8 @@ class Shetab:
 
     def set_http_handler(self, handler: HTTPHandler) -> HTTPHandler:
         """Assign the primary HTTP ASGI handler for this application."""
+        self._explicit_http_handler = True
+        self._compiled = None
         self._http_handler = handler
         return handler
 
@@ -130,7 +202,7 @@ class Shetab:
 
         scope_type = scope.get("type")
         raise NotImplementedError(
-            f"ASGI scope type {scope_type!r} is not supported in Phase 1 foundation."
+            f"ASGI scope type {scope_type!r} is not supported in the current foundation."
         )
 
     async def _handle_http(self, scope: HTTPScope, receive: Receive, send: Send) -> None:

@@ -1,0 +1,245 @@
+"""AST-filtered application module discovery and pyproject.toml scan configuration."""
+
+from __future__ import annotations
+
+import ast
+import importlib
+import importlib.util
+import inspect
+import pkgutil
+import tomllib
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import cast
+
+from shetabpy.exceptions import CompilationError
+from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
+from shetabpy.routing.router import Router
+
+_SHETAB_DECORATOR_NAMES: frozenset[str] = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "route", "Controller", "Router"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryResult:
+    """Discovered route functions, controller classes, and Router instances."""
+
+    functions: tuple[Callable[..., object], ...]
+    controllers: tuple[type[object], ...]
+    routers: tuple[Router, ...]
+    scanned_modules: tuple[str, ...]
+    skipped_modules: tuple[str, ...]
+
+
+def module_file_uses_shetab_decorators(file_path: Path) -> bool:
+    """Return True if *file_path* statically references ShetabPy imports or decorators."""
+    try:
+        source = file_path.read_text(encoding="utf-8")
+    except OSError:
+        return True
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        # Let importlib surface real syntax errors cleanly during module import.
+        return True
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "shetabpy" or alias.name.startswith("shetabpy."):
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module is not None and (
+                node.module == "shetabpy" or node.module.startswith("shetabpy.")
+            ):
+                return True
+        elif isinstance(node, ast.Name) and node.id in _SHETAB_DECORATOR_NAMES:
+            return True
+    return False
+
+
+def discover_from_module_object(
+    module: ModuleType,
+    *,
+    seen_ids: set[int] | None = None,
+) -> DiscoveryResult:
+    """Collect route handlers, @Controller classes, and Routers defined in *module*."""
+    seen: set[int] = seen_ids if seen_ids is not None else set()
+    routers: list[Router] = []
+    router_handler_ids: set[int] = set()
+
+    for attr_value in vars(module).values():
+        if isinstance(attr_value, Router) and id(attr_value) not in seen:
+            seen.add(id(attr_value))
+            routers.append(attr_value)
+            for entry in attr_value.iter_entries():
+                router_handler_ids.add(id(entry.handler))
+
+    functions: list[Callable[..., object]] = []
+    controllers: list[type[object]] = []
+
+    for attr_value in vars(module).values():
+        obj_id = id(attr_value)
+        if obj_id in seen or obj_id in router_handler_ids:
+            continue
+        if isinstance(attr_value, type):
+            if (
+                getattr(attr_value, "__module__", None) == module.__name__
+                and get_controller_metadata(attr_value) is not None
+            ):
+                seen.add(obj_id)
+                controllers.append(attr_value)
+        elif (
+            callable(attr_value)
+            and getattr(attr_value, "__module__", None) == module.__name__
+            and get_route_metadata(attr_value)
+        ):
+            seen.add(obj_id)
+            functions.append(attr_value)
+
+    return DiscoveryResult(
+        functions=tuple(functions),
+        controllers=tuple(controllers),
+        routers=tuple(routers),
+        scanned_modules=(module.__name__,),
+        skipped_modules=(),
+    )
+
+
+def _should_import_module_origin(origin: str | None) -> bool:
+    if origin is None or origin in {"built-in", "frozen"}:
+        return False
+    origin_path = Path(origin)
+    if origin_path.suffix != ".py":
+        return True
+    return module_file_uses_shetab_decorators(origin_path)
+
+
+def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
+    """Discover routes, controllers, and routers across modules using AST pre-filtering."""
+    seen_ids: set[int] = set()
+    all_functions: list[Callable[..., object]] = []
+    all_controllers: list[type[object]] = []
+    all_routers: list[Router] = []
+    scanned: list[str] = []
+    skipped: list[str] = []
+
+    candidate_names: list[str] = []
+    for root_name in module_names:
+        try:
+            spec = importlib.util.find_spec(root_name)
+        except (ImportError, ValueError) as exc:
+            raise CompilationError(f"Failed to locate module {root_name!r}: {exc}") from exc
+        if spec is None:
+            raise CompilationError(f"Module {root_name!r} could not be found.")
+
+        if spec.submodule_search_locations is not None:
+            if _should_import_module_origin(spec.origin):
+                candidate_names.append(root_name)
+            else:
+                skipped.append(root_name)
+            for mod_info in pkgutil.walk_packages(
+                spec.submodule_search_locations,
+                prefix=f"{root_name}.",
+            ):
+                sub_spec = importlib.util.find_spec(mod_info.name)
+                if sub_spec is not None and _should_import_module_origin(sub_spec.origin):
+                    candidate_names.append(mod_info.name)
+                else:
+                    skipped.append(mod_info.name)
+        elif _should_import_module_origin(spec.origin):
+            candidate_names.append(root_name)
+        else:
+            skipped.append(root_name)
+
+    for mod_name in dict.fromkeys(candidate_names):
+        try:
+            module = importlib.import_module(mod_name)
+        except Exception as exc:
+            raise CompilationError(f"Failed to import module {mod_name!r}: {exc}") from exc
+
+        result = discover_from_module_object(module, seen_ids=seen_ids)
+        scanned.append(mod_name)
+        all_functions.extend(result.functions)
+        all_controllers.extend(result.controllers)
+        all_routers.extend(result.routers)
+
+    return DiscoveryResult(
+        functions=tuple(all_functions),
+        controllers=tuple(all_controllers),
+        routers=tuple(all_routers),
+        scanned_modules=tuple(scanned),
+        skipped_modules=tuple(dict.fromkeys(skipped)),
+    )
+
+
+def discover_caller_module(
+    skip_module_prefixes: tuple[str, ...] = ("shetabpy.",),
+) -> DiscoveryResult:
+    """Inspect the immediate caller module outside ShetabPy internals."""
+    frame = inspect.currentframe()
+    try:
+        caller = frame.f_back if frame is not None else None
+        while caller is not None:
+            mod_name = caller.f_globals.get("__name__")
+            if isinstance(mod_name, str) and not mod_name.startswith(skip_module_prefixes):
+                module = inspect.getmodule(caller)
+                if module is not None:
+                    return discover_from_module_object(module)
+            caller = caller.f_back
+    finally:
+        del frame
+
+    return DiscoveryResult(
+        functions=(),
+        controllers=(),
+        routers=(),
+        scanned_modules=(),
+        skipped_modules=(),
+    )
+
+
+def load_pyproject_scan_config(cwd: Path | None = None) -> tuple[tuple[str, ...], str]:
+    """Load [tool.shetabpy] scan modules and output_dir from pyproject.toml if present."""
+    base_dir = cwd if cwd is not None else Path.cwd()
+    pyproject_path = base_dir / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return ((), ".shetab")
+
+    try:
+        parsed = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise CompilationError(f"Failed to parse pyproject.toml: {exc}") from exc
+
+    tool_raw = parsed.get("tool")
+    if not isinstance(tool_raw, dict):
+        return ((), ".shetab")
+    tool = cast("dict[str, object]", tool_raw)
+    shetab_raw = tool.get("shetabpy")
+    if not isinstance(shetab_raw, dict):
+        return ((), ".shetab")
+    shetab_cfg = cast("dict[str, object]", shetab_raw)
+
+    scan_raw = shetab_cfg.get("scan", ())
+    if not isinstance(scan_raw, list) or not all(
+        isinstance(item, str) for item in cast("list[object]", scan_raw)
+    ):
+        raise CompilationError("[tool.shetabpy].scan in pyproject.toml must be a list of strings.")
+    scan = tuple(cast("list[str]", scan_raw))
+
+    output_dir_raw = shetab_cfg.get("output_dir", ".shetab")
+    if not isinstance(output_dir_raw, str) or not output_dir_raw.strip():
+        raise CompilationError(
+            "[tool.shetabpy].output_dir in pyproject.toml must be a non-empty string."
+        )
+    output_path = Path(output_dir_raw)
+    if output_path.is_absolute():
+        raise CompilationError(
+            "[tool.shetabpy].output_dir must be a project-relative path, not an absolute path."
+        )
+
+    return (scan, output_dir_raw)

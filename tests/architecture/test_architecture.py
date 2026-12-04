@@ -6,7 +6,11 @@ import ast
 import importlib
 from pathlib import Path
 
-from shetabpy import HTTPScope, Shetab, ShetabConfig
+import httpx
+import pytest
+
+from shetabpy import GET, HTTPScope, Shetab, ShetabConfig
+from shetabpy.core import compiler, discovery
 from shetabpy.core.asgi import Send
 
 
@@ -84,3 +88,29 @@ def test_no_circular_module_imports_in_shetabpy() -> None:
 
     for module in graph:
         visit(module)
+
+
+async def test_no_route_discovery_or_recompilation_during_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @GET("/fast")
+    async def fast_route() -> dict[str, bool]:
+        return {"fast": True}
+
+    app = Shetab(routes=[fast_route], auto_discover=False)
+
+    def forbidden(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise AssertionError("Discovery/compilation must never run during HTTP requests.")
+
+    monkeypatch.setattr(discovery, "discover_from_modules", forbidden)
+    monkeypatch.setattr(discovery, "discover_caller_module", forbidden)
+    monkeypatch.setattr(compiler, "build_registry", forbidden)
+    monkeypatch.setattr(compiler, "compile_registry", forbidden)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get("/fast")
+
+    assert response.status_code == 200
+    assert response.json() == {"fast": True}

@@ -1,4 +1,4 @@
-"""Core ASGI, context, and lifecycle primitives for ShetabPy."""
+"""Core ASGI, compiler, context, discovery, lifecycle, and metadata primitives."""
 
 from shetabpy.core.asgi import (
     ASGIApp,
@@ -19,13 +19,37 @@ from shetabpy.core.asgi import (
     send_json_bytes,
     send_text,
 )
+from shetabpy.core.compiler import (
+    BuildArtifactResult,
+    CompiledApplication,
+    build_compiled_artifacts,
+    build_registry,
+    compile_registry,
+    render_compiled_app_source,
+    render_manifest_json,
+)
 from shetabpy.core.context import (
     AppState,
     RequestContext,
     get_request_context,
     request_context_scope,
 )
+from shetabpy.core.discovery import (
+    DiscoveryResult,
+    discover_caller_module,
+    discover_from_module_object,
+    discover_from_modules,
+    load_pyproject_scan_config,
+    module_file_uses_shetab_decorators,
+)
 from shetabpy.core.lifecycle import LifecycleHook, LifecycleManager, LifecycleState
+from shetabpy.core.metadata import (
+    ControllerMetadata,
+    HTTPMethod,
+    ParamSpec,
+    RouteDefinition,
+    RouteMetadata,
+)
 
 __all__ = [
     "ASGIApp",
@@ -33,21 +57,39 @@ __all__ = [
     "ASGIHeader",
     "ASGIHeaders",
     "AppState",
+    "BuildArtifactResult",
+    "CompiledApplication",
+    "ControllerMetadata",
+    "DiscoveryResult",
     "HTTPHandler",
+    "HTTPMethod",
     "HTTPScope",
     "LifecycleHook",
     "LifecycleManager",
     "LifecycleState",
     "LifespanScope",
+    "ParamSpec",
     "Receive",
     "RequestContext",
+    "RouteDefinition",
+    "RouteMetadata",
     "Scope",
     "Send",
+    "build_compiled_artifacts",
+    "build_registry",
+    "compile_registry",
+    "discover_caller_module",
+    "discover_from_module_object",
+    "discover_from_modules",
     "encode_headers",
     "extract_header",
     "get_request_context",
     "is_http_scope",
     "is_lifespan_scope",
+    "load_pyproject_scan_config",
+    "module_file_uses_shetab_decorators",
+    "render_compiled_app_source",
+    "render_manifest_json",
     "request_context_scope",
     "send_bytes",
     "send_json_bytes",

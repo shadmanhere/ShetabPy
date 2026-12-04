@@ -17,6 +17,18 @@ class LifecycleError(ShetabError):
     """Raised when application startup or shutdown lifecycle hooks fail."""
 
 
+class CompilationError(ShetabError):
+    """Base exception for build-time / AOT compilation errors."""
+
+
+class RouteValidationError(CompilationError):
+    """Raised when a route declaration, path, or signature is invalid."""
+
+
+class DuplicateRouteError(CompilationError):
+    """Raised when two routes conflict on the same HTTP method and path structure."""
+
+
 class HTTPException(ShetabError):
     """Structured HTTP error raised by handlers or framework components."""
 

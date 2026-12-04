@@ -29,11 +29,21 @@ Before Phase 1 implementation, the repository contained:
 - `shetabpy.application.Shetab` (ASGI entrypoint, exception MRO resolution, safe 500 masking).
 - `examples/minimal_app.py` and unit/integration/architecture tests under `tests/`.
 
-## 4. Remaining Phases Roadmap
+## 4. Phase 2 Implemented Scope
 
-- **Phase 2:** Metadata-only route decorators, AST-filtered discovery, radix/static registry, `.shetab/compiled_app.py` AOT codegen, and CLI (`shetab build`, `shetab check`, `shetab routes`).
+- `shetabpy.core.metadata`: Immutable `RouteMetadata`, `ControllerMetadata`, `ParamSpec`, and `RouteDefinition` structures (storing project-relative POSIX source paths only).
+- `shetabpy.routing.decorators`: Metadata-only `@GET`, `@POST`, `@PUT`, `@PATCH`, `@DELETE`, `@route`, and `@Controller` decorators with zero global mutable state.
+- `shetabpy.routing.router`: Instance-scoped `Router` supporting prefix/tag composition and nested `include_router(...)`.
+- `shetabpy.routing.matching`: Path normalization, canonical structural conflict keys, and a two-tier `RouteMatcher` (O(1) static table + segment trie with 405 `Allow` support).
+- `shetabpy.routing.registry`: Strict signature/annotation validation and frozen `RouteRegistry` with `DuplicateRouteError` detection.
+- `shetabpy.core.discovery`: AST-filtered module discovery (skipping modules that do not reference ShetabPy before importing) and `[tool.shetabpy]` `pyproject.toml` config loading.
+- `shetabpy.core.compiler`: Pre-compiled `TypeAdapter` JSON validation/serialization, thread-pool offloading for sync handlers, in-memory compilation (`compile_registry`), and AOT codegen emitting `.shetab/compiled_app.py` and `.shetab/manifest.json` without absolute paths.
+- `shetabpy.cli.main`: `shetabpy build`, `shetabpy check`, and `shetabpy routes` commands.
+
+## 5. Remaining Phases Roadmap
+
 - **Phase 3:** PEP 695 `Inject[T]` DI, `@Service`/`@Provider`, `TRANSIENT`/`REQUEST`/`APPLICATION` scopes, captive/circular detection, and inlined factory codegen.
 - **Phase 4:** Full `Request`/`Response` abstractions, Pydantic v2 `TypeAdapter` validation, async middleware, and core security defaults.
 - **Phase 5:** SQLAlchemy 2.x async engine/session providers and Alembic integration.
-- **Phase 6:** TypeScript definitions and static OpenAPI JSON (`shetab generate types`).
-- **Phase 7:** Persistent Worker + Ephemeral/Serverless adapters, `/healthz` & `/readyz`, Docker template, `shetab dev`/`start`, and comparative benchmarks.
+- **Phase 6:** TypeScript definitions and static OpenAPI JSON (`shetabpy generate types`).
+- **Phase 7:** Persistent Worker + Ephemeral/Serverless adapters, `/healthz` & `/readyz`, Docker template, `shetabpy dev`/`start`, and comparative benchmarks.

@@ -1,0 +1,73 @@
+"""Immutable compile-time metadata structures for routes and controllers."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal
+
+HTTPMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+VALID_HTTP_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+
+ROUTE_META_ATTR = "__shetab_meta__"
+CONTROLLER_META_ATTR = "__shetab_controller_meta__"
+
+
+@dataclass(frozen=True, slots=True)
+class RouteMetadata:
+    """Immutable metadata attached by route decorators onto a handler function."""
+
+    method: HTTPMethod
+    path: str
+    status_code: int = 200
+    name: str | None = None
+    tags: tuple[str, ...] = ()
+    summary: str | None = None
+    description: str | None = None
+    deprecated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ControllerMetadata:
+    """Immutable metadata attached by @Controller onto a controller class."""
+
+    prefix: str = ""
+    tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ParamSpec:
+    """Validated parameter binding specification for a compiled route."""
+
+    name: str
+    kind: Literal["path", "query", "body"]
+    annotation: object
+    required: bool
+    has_default: bool = False
+    default: object = None
+
+
+@dataclass(frozen=True, slots=True)
+class RouteDefinition:
+    """Fully validated, immutable route definition produced during compilation."""
+
+    method: HTTPMethod
+    path: str
+    normalized_path: str
+    structural_key: str
+    handler: Callable[..., object]
+    handler_module: str
+    handler_qualname: str
+    is_async: bool
+    status_code: int
+    name: str
+    tags: tuple[str, ...]
+    summary: str | None
+    description: str | None
+    deprecated: bool
+    path_params: tuple[ParamSpec, ...]
+    query_params: tuple[ParamSpec, ...]
+    body_param: ParamSpec | None
+    return_annotation: object
+    controller_cls: type[object] | None = None
+    source_file: str | None = None

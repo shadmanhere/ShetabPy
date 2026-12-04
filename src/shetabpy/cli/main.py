@@ -1,0 +1,197 @@
+"""ShetabPy CLI (`shetabpy`) entrypoint for build, check, and route inspection."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from shetabpy.config import ShetabConfig
+from shetabpy.core.compiler import build_compiled_artifacts, build_registry
+from shetabpy.core.discovery import load_pyproject_scan_config
+from shetabpy.core.metadata import RouteDefinition
+from shetabpy.exceptions import ShetabError
+
+
+def _ensure_cwd_on_sys_path() -> None:
+    cwd_str = str(Path.cwd())
+    if cwd_str not in sys.path:
+        sys.path.insert(0, cwd_str)
+
+
+def _resolve_scan_and_output(
+    scan_args: Sequence[str] | None,
+    output_arg: str | None = None,
+) -> tuple[tuple[str, ...], Path]:
+    pyproject_scan, pyproject_output = load_pyproject_scan_config()
+    scan_modules = tuple(scan_args) if scan_args else pyproject_scan
+    if not scan_modules:
+        raise ShetabError(
+            "No modules specified to scan. Pass --scan <module> or configure "
+            "[tool.shetabpy].scan in pyproject.toml."
+        )
+
+    raw_output = output_arg if output_arg is not None else pyproject_output
+    output_path = Path(raw_output)
+    if output_path.is_absolute():
+        raise ShetabError("Output directory must be a project-relative path, not absolute.")
+    return (scan_modules, output_path)
+
+
+def _format_routes_table(routes: tuple[RouteDefinition, ...]) -> str:
+    if not routes:
+        return "No routes registered."
+
+    headers = ("METHOD", "PATH", "NAME", "STATUS", "MODE", "HANDLER")
+    rows = [
+        (
+            r.method,
+            r.normalized_path,
+            r.name,
+            str(r.status_code),
+            "async" if r.is_async else "sync",
+            f"{r.handler_module}:{r.handler_qualname}",
+        )
+        for r in routes
+    ]
+    widths = [
+        max(len(headers[idx]), *(len(row[idx]) for row in rows)) for idx in range(len(headers))
+    ]
+    lines = [
+        "  ".join(headers[idx].ljust(widths[idx]) for idx in range(len(headers))),
+        "  ".join("-" * widths[idx] for idx in range(len(headers))),
+    ]
+    for row in rows:
+        lines.append("  ".join(row[idx].ljust(widths[idx]) for idx in range(len(headers))))
+    return "\n".join(lines)
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    _ensure_cwd_on_sys_path()
+    scan_arg: list[str] | None = getattr(args, "scan", None)
+    output_arg: str | None = getattr(args, "output", None)
+    scan_modules, output_dir = _resolve_scan_and_output(scan_arg, output_arg)
+
+    config = ShetabConfig()
+    registry = build_registry(scan=scan_modules)
+    result = build_compiled_artifacts(
+        registry,
+        output_dir=output_dir,
+        max_body_bytes=config.max_request_body_bytes,
+    )
+    print(
+        f"Built {result.route_count} route(s): "
+        f"{result.compiled_app_path.as_posix()}, {result.manifest_path.as_posix()}"
+    )
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    _ensure_cwd_on_sys_path()
+    scan_arg: list[str] | None = getattr(args, "scan", None)
+    scan_modules, _ = _resolve_scan_and_output(scan_arg)
+
+    registry = build_registry(scan=scan_modules)
+    print(
+        f"Check passed: {len(registry.routes)} route(s) validated "
+        f"across {len(scan_modules)} target(s)."
+    )
+    return 0
+
+
+def _cmd_routes(args: argparse.Namespace) -> int:
+    _ensure_cwd_on_sys_path()
+    scan_arg: list[str] | None = getattr(args, "scan", None)
+    as_json = bool(getattr(args, "json", False))
+    scan_modules, _ = _resolve_scan_and_output(scan_arg)
+
+    registry = build_registry(scan=scan_modules)
+    if as_json:
+        payload = [
+            {
+                "method": r.method,
+                "path": r.normalized_path,
+                "name": r.name,
+                "status_code": r.status_code,
+                "async": r.is_async,
+                "tags": list(r.tags),
+                "handler": f"{r.handler_module}:{r.handler_qualname}",
+            }
+            for r in registry.routes
+        ]
+        print(json.dumps(payload, indent=2))
+    else:
+        print(_format_routes_table(registry.routes))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the root ArgumentParser for the `shetabpy` CLI."""
+    parser = argparse.ArgumentParser(
+        prog="shetabpy",
+        description="ShetabPy AOT compiler and developer CLI.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    build_parser_cmd = subparsers.add_parser(
+        "build",
+        help="Compile routes and emit AOT artifacts (.shetab/compiled_app.py).",
+    )
+    build_parser_cmd.add_argument(
+        "--scan",
+        action="append",
+        help="Module or package name to scan (repeatable).",
+    )
+    build_parser_cmd.add_argument(
+        "--output",
+        default=None,
+        help="Relative output directory for AOT build artifacts (default: .shetab).",
+    )
+    build_parser_cmd.set_defaults(func=_cmd_build)
+
+    check_parser_cmd = subparsers.add_parser(
+        "check",
+        help="Validate routes, signatures, and duplicate conflicts without writing files.",
+    )
+    check_parser_cmd.add_argument(
+        "--scan",
+        action="append",
+        help="Module or package name to scan (repeatable).",
+    )
+    check_parser_cmd.set_defaults(func=_cmd_check)
+
+    routes_parser_cmd = subparsers.add_parser(
+        "routes",
+        help="Inspect discovered and compiled routes.",
+    )
+    routes_parser_cmd.add_argument(
+        "--scan",
+        action="append",
+        help="Module or package name to scan (repeatable).",
+    )
+    routes_parser_cmd.add_argument(
+        "--json",
+        action="store_true",
+        help="Print compiled route metadata as JSON.",
+    )
+    routes_parser_cmd.set_defaults(func=_cmd_routes)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Execute the `shetabpy` CLI and return a process exit code."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    handler = args.func
+    try:
+        return int(handler(args))
+    except ShetabError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
