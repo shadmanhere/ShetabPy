@@ -10,8 +10,10 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from shetabpy.cli.watcher import DevBuildWatcher
 from shetabpy.config import ShetabConfig
 from shetabpy.core.compiler import (
+    build_application_bundle,
     build_application_components,
     build_compiled_artifacts,
     build_registry,
@@ -87,12 +89,19 @@ def _cmd_build(args: argparse.Namespace) -> int:
     scan_modules, output_dir = _resolve_scan_and_output(scan_arg, output_arg)
 
     config = ShetabConfig()
-    registry, di_graph = build_application_components(scan=scan_modules, config=config)
+    bundle = build_application_bundle(scan=scan_modules, config=config)
+    max_body = (
+        bundle.app_settings.max_request_body_bytes
+        if bundle.app_settings is not None
+        and bundle.app_settings.max_request_body_bytes is not None
+        else config.max_request_body_bytes
+    )
     result = build_compiled_artifacts(
-        registry,
+        bundle.registry,
         output_dir=output_dir,
-        di_graph=di_graph,
-        max_body_bytes=config.max_request_body_bytes,
+        di_graph=bundle.di_graph,
+        max_body_bytes=max_body,
+        app_settings=bundle.app_settings,
     )
     print(
         f"Built {result.route_count} route(s): "
@@ -196,21 +205,37 @@ def _cmd_dev(args: argparse.Namespace) -> int:
         return 0
 
     scan_modules, output_dir = _resolve_scan_and_output(scan_arg)
-    registry, di_graph = build_application_components(scan=scan_modules, config=cfg)
+    bundle = build_application_bundle(scan=scan_modules, config=cfg)
+    max_body = (
+        bundle.app_settings.max_request_body_bytes
+        if bundle.app_settings is not None
+        and bundle.app_settings.max_request_body_bytes is not None
+        else cfg.max_request_body_bytes
+    )
     result = build_compiled_artifacts(
-        registry,
+        bundle.registry,
         output_dir=output_dir,
-        di_graph=di_graph,
-        max_body_bytes=cfg.max_request_body_bytes,
+        di_graph=bundle.di_graph,
+        max_body_bytes=max_body,
+        app_settings=bundle.app_settings,
     )
     os.environ["SHETAB_COMPILED_APP"] = result.compiled_app_path.as_posix()
     if reload_enabled:
-        PersistentWorkerAdapter.run(
-            "shetabpy.deployment.adapters:load_compiled_app_from_env",
-            profile,
-            cfg,
-            factory=True,
+        watch_profile = RuntimeProfile(
+            mode="persistent",
+            host=host,
+            port=port,
+            workers=1,
+            reload=True,
+            reload_dirs=(output_dir.as_posix(),),
         )
+        with DevBuildWatcher(scan_modules, output_dir):
+            PersistentWorkerAdapter.run(
+                "shetabpy.deployment.adapters:load_compiled_app_from_env",
+                watch_profile,
+                cfg,
+                factory=True,
+            )
     else:
         app_obj = load_compiled_app_from_path(result.compiled_app_path)
         PersistentWorkerAdapter.run(app_obj, profile, cfg)

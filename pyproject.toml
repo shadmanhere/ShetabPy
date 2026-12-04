@@ -38,6 +38,10 @@ dev = [
     "alembic>=1.14,<2",
     "aiosqlite>=0.20",
 ]
+bench = [
+    "fastapi>=0.115",
+    "starlette>=0.41",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/shetabpy"]

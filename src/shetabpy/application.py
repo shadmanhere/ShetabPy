@@ -2,22 +2,23 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from types import TracebackType
+from typing import cast
 from uuid import uuid4
 
 from shetabpy.config import ShetabConfig
 from shetabpy.core.asgi import (
     HTTPHandler,
     HTTPScope,
+    LifespanScope,
     Receive,
     Scope,
     Send,
     encode_headers,
     extract_header,
-    is_http_scope,
-    is_lifespan_scope,
     send_json_bytes,
 )
 from shetabpy.core.compiler import (
@@ -25,7 +26,12 @@ from shetabpy.core.compiler import (
     build_application_components,
     compile_registry,
 )
-from shetabpy.core.context import AppState, RequestContext, request_context_scope
+from shetabpy.core.context import (
+    AppState,
+    RequestContext,
+    reset_request_context,
+    set_request_context,
+)
 from shetabpy.core.discovery import discover_caller_module
 from shetabpy.core.lifecycle import LifecycleHook, LifecycleManager
 from shetabpy.core.metadata import RouteDefinition
@@ -48,6 +54,8 @@ ExceptionHandler = Callable[[HTTPScope, Exception, Send], Awaitable[None]]
 
 class Shetab:
     """Core ASGI 3.0 application container with isolated per-instance state, DI, and middleware."""
+
+    _shetab_app_marker: bool = True
 
     def __init__(
         self,
@@ -93,6 +101,8 @@ class Shetab:
         self._cors_config: CORSConfig | None = cors
         self._security_headers_config: SecurityHeadersConfig | None = security_headers
         self._compiled: CompiledApplication | None = None
+        self._req_id_prefix: str = uuid4().hex[:16]
+        self._req_counter: itertools.count[int] = itertools.count(1)
         self.container: DIContainer = container if container is not None else DIContainer()
         if self.container.graph.get(ShetabConfig) is None:
             self.container.graph.add_instance(ShetabConfig, self.config, replace=True)
@@ -133,6 +143,8 @@ class Shetab:
             *self._middlewares,
         ]
         wrapped_handler = build_middleware_chain(self._http_handler, inner_chain)
+        if self._cors_config is None and self._security_headers_config is None:
+            return wrapped_handler
 
         async def _error_boundary(scope: HTTPScope, receive: Receive, send: Send) -> None:
             try:
@@ -178,6 +190,21 @@ class Shetab:
         if self._compiled is None:
             return ()
         return self._compiled.registry.routes
+
+    @property
+    def cors_config(self) -> CORSConfig | None:
+        """Return configured CORSConfig if enabled on this application."""
+        return self._cors_config
+
+    @property
+    def security_headers_config(self) -> SecurityHeadersConfig | None:
+        """Return configured SecurityHeadersConfig if enabled on this application."""
+        return self._security_headers_config
+
+    @property
+    def middlewares(self) -> tuple[Middleware, ...]:
+        """Return registered custom ASGI middlewares."""
+        return tuple(self._middlewares)
 
     def add_middleware(self, middleware: Middleware) -> Middleware:
         """Register an ASGI middleware and rebuild the precomputed pipeline before startup."""
@@ -311,31 +338,43 @@ class Shetab:
         await self.shutdown()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if is_lifespan_scope(scope):
-            await self.lifecycle.handle_lifespan(scope, receive, send)
-            return
-
-        if is_http_scope(scope):
-            await self._handle_http(scope, receive, send)
-            return
-
         scope_type = scope.get("type")
+        if (
+            scope_type == "http"
+            and isinstance(scope.get("method"), str)
+            and isinstance(scope.get("path"), str)
+        ):
+            await self._handle_http(cast("HTTPScope", scope), receive, send)
+            return
+
+        if scope_type == "lifespan":
+            await self.lifecycle.handle_lifespan(cast("LifespanScope", scope), receive, send)
+            return
+
         raise NotImplementedError(
             f"ASGI scope type {scope_type!r} is not supported in the current foundation."
         )
 
     async def _handle_http(self, scope: HTTPScope, receive: Receive, send: Send) -> None:
-        request_id = extract_header(scope, b"x-request-id") or uuid4().hex
+        request_id: str | None = None
+        for h_name, h_val in scope.get("headers", ()):
+            if h_name.lower() == b"x-request-id":
+                request_id = h_val.decode("latin-1")
+                break
+        if request_id is None:
+            request_id = f"{self._req_id_prefix}{next(self._req_counter):016x}"
         context = RequestContext(
             request_id=request_id,
             method=scope["method"],
             path=scope["path"],
         )
-        with request_context_scope(context):
-            try:
-                await self._pipeline(scope, receive, send)
-            except Exception as exc:
-                await self._handle_exception(scope, exc, send, request_id)
+        token = set_request_context(context)
+        try:
+            await self._pipeline(scope, receive, send)
+        except Exception as exc:
+            await self._handle_exception(scope, exc, send, request_id)
+        finally:
+            reset_request_context(token)
 
     def _resolve_exception_handler(self, exc: Exception) -> ExceptionHandler | None:
         for cls in type(exc).__mro__:

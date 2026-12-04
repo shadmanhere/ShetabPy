@@ -178,11 +178,18 @@ def body_size_limit_middleware(max_bytes: int) -> Middleware:
 
     def wrapper(next_handler: HTTPHandler) -> HTTPHandler:
         async def middleware(scope: HTTPScope, receive: Receive, send: Send) -> None:
-            headers = Headers(scope.get("headers", ()))
-            raw_len = headers.get("content-length")
-            if raw_len is not None:
+            raw_len_bytes: bytes | None = None
+            has_transfer_encoding = False
+            for h_name, h_val in scope.get("headers", ()):
+                lower_name = h_name.lower()
+                if lower_name == b"content-length" and raw_len_bytes is None:
+                    raw_len_bytes = h_val
+                elif lower_name == b"transfer-encoding":
+                    has_transfer_encoding = True
+
+            if raw_len_bytes is not None:
                 try:
-                    declared = int(raw_len)
+                    declared = int(raw_len_bytes)
                 except ValueError as exc:
                     raise HTTPException(
                         400,
@@ -195,6 +202,9 @@ def body_size_limit_middleware(max_bytes: int) -> Middleware:
                         "Request body exceeds maximum allowed size.",
                         error_code="payload_too_large",
                     )
+            elif not has_transfer_encoding and scope["method"] in ("GET", "HEAD", "OPTIONS"):
+                await next_handler(scope, receive, send)
+                return
 
             seen_bytes = 0
 

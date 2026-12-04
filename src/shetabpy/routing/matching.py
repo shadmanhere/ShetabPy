@@ -110,6 +110,7 @@ class RouteMatcher[T]:
 
     def __init__(self) -> None:
         self._static: dict[str, dict[str, T]] = {}
+        self._static_exact: dict[tuple[str, str], T] = {}
         self._root: _TrieNode[T] = _TrieNode[T]()
 
     def add(self, method: str, normalized_path: str, target: T) -> None:
@@ -118,6 +119,7 @@ class RouteMatcher[T]:
         if "{" not in normalized_path:
             method_map = self._static.setdefault(normalized_path, {})
             method_map[upper_method] = target
+            self._static_exact[(upper_method, normalized_path)] = target
             return
 
         node = self._root
@@ -140,6 +142,10 @@ class RouteMatcher[T]:
                     node.static_children[segment] = child
                 node = child
         node.handlers[upper_method] = target
+
+    def match_static(self, method: str, path: str) -> T | None:
+        """Fast O(1) lookup for exact static routes without MatchResult allocation."""
+        return self._static_exact.get((method, path))
 
     def match(self, method: str, path: str) -> MatchResult[T]:
         """Match an incoming HTTP method and raw path."""

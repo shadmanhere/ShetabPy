@@ -239,3 +239,107 @@ async def chunks() -> StreamingResponse:
     assert r_jump.headers["location"] == "/echo"
     assert r_chunks.status_code == 200
     assert r_chunks.text == "ab"
+
+
+async def test_aot_build_preserves_app_cors_security_headers_and_middlewares(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shetabpy.core.compiler import build_application_bundle
+
+    pkg_name = "aot_sec_preserved_pkg"
+    pkg_dir = tmp_path / pkg_name
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "app_mod.py").write_text(
+        """from __future__ import annotations
+
+from shetabpy import (
+    GET,
+    CORSConfig,
+    HTTPScope,
+    MutableHeaders,
+    SecurityHeadersConfig,
+    Shetab,
+    ShutdownController,
+)
+from shetabpy.core.asgi import HTTPHandler, Receive, Send
+
+
+def tag_header_middleware(next_handler: HTTPHandler) -> HTTPHandler:
+    async def wrapped(scope: HTTPScope, receive: Receive, send: Send) -> None:
+        async def send_tagged(message: dict[str, object]) -> None:
+            if message.get("type") == "http.response.start":
+                hdrs = MutableHeaders(message.get("headers", []))  # type: ignore[arg-type]
+                hdrs.set("x-custom-mw", "active")
+                message = {**message, "headers": hdrs.to_asgi()}
+            await send(message)
+
+        await next_handler(scope, receive, send_tagged)
+
+    return wrapped
+
+
+shutdown_ctrl = ShutdownController()
+
+
+@GET("/ping")
+async def ping() -> dict[str, bool]:
+    return {"ok": True}
+
+
+app = Shetab(
+    cors=CORSConfig(allow_origins=("https://ui.example.com",), allow_credentials=True),
+    security_headers=SecurityHeadersConfig(x_frame_options="SAMEORIGIN"),
+    middlewares=[tag_header_middleware, shutdown_ctrl.middleware()],
+    auto_discover=False,
+    routes=[ping],
+)
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    for name in list(sys.modules):
+        if name == pkg_name or name.startswith(f"{pkg_name}."):
+            del sys.modules[name]
+
+    bundle = build_application_bundle(scan=[pkg_name])
+    assert bundle.app_settings is not None
+    assert bundle.app_settings.cors is not None
+    assert bundle.app_settings.security_headers is not None
+    assert len(bundle.app_settings.middlewares) == 2
+
+    build_res = build_compiled_artifacts(
+        bundle.registry,
+        output_dir=Path(".shetab"),
+        di_graph=bundle.di_graph,
+        app_settings=bundle.app_settings,
+    )
+    compiled_text = build_res.compiled_app_path.read_text(encoding="utf-8")
+    assert "_DEFAULT_CORS = CORSConfig(" in compiled_text
+    assert "_DEFAULT_SECURITY_HEADERS = SecurityHeadersConfig(" in compiled_text
+    assert "_DEFAULT_MIDDLEWARES" in compiled_text
+
+    spec = importlib.util.spec_from_file_location("gen_sec_app", build_res.compiled_app_path)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    compiled_app = mod.create_compiled_app()
+    assert isinstance(compiled_app, Shetab)
+
+    async with compiled_app:
+        transport = httpx.ASGITransport(app=compiled_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            res = await client.get("/ping", headers={"Origin": "https://ui.example.com"})
+
+    assert res.status_code == 200
+    assert res.json() == {"ok": True}
+    assert res.headers["access-control-allow-origin"] == "https://ui.example.com"
+    assert res.headers["access-control-allow-credentials"] == "true"
+    assert res.headers["x-frame-options"] == "SAMEORIGIN"
+    assert res.headers["x-content-type-options"] == "nosniff"
+    assert res.headers["x-custom-mw"] == "active"

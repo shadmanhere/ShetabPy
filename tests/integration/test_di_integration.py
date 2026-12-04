@@ -275,3 +275,110 @@ class ApiController:
 
     assert resp.status_code == 200
     assert resp.json() == {"text": "hi from AotDIApp", "closed_before_return": False}
+
+
+async def test_aot_inlined_di_graph_scopes_and_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pkg_name = "aot_inline_di_pkg"
+    pkg_dir = tmp_path / pkg_name
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "app_mod.py").write_text(
+        """from __future__ import annotations
+
+from shetabpy import GET, Inject, Provider, Scope, Service, ShetabConfig
+
+
+@Service(scope=Scope.APPLICATION)
+class AppBanner:
+    def __init__(self, config: Inject[ShetabConfig]) -> None:
+        self.app_name = config.app_name
+
+
+@Service(scope=Scope.REQUEST)
+class RequestTrace:
+    _seq = 0
+
+    def __init__(self) -> None:
+        type(self)._seq += 1
+        self.seq = type(self)._seq
+
+
+@Service(scope=Scope.REQUEST)
+class AuditHelper:
+    def __init__(self, trace: Inject[RequestTrace], banner: Inject[AppBanner]) -> None:
+        self.trace = trace
+        self.banner = banner
+
+
+@Provider(scope=Scope.TRANSIENT)
+def build_nonce() -> str:
+    return "live-nonce"
+
+
+@GET("/inlined")
+async def inlined_route(
+    trace: Inject[RequestTrace],
+    helper: Inject[AuditHelper],
+    nonce_a: Inject[str],
+    nonce_b: Inject[str],
+) -> dict[str, object]:
+    return {
+        "app": helper.banner.app_name,
+        "shared_req": trace is helper.trace,
+        "trace_seq": trace.seq,
+        "nonces": [nonce_a, nonce_b],
+    }
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    for name in list(sys.modules):
+        if name == pkg_name or name.startswith(f"{pkg_name}."):
+            del sys.modules[name]
+
+    cfg = ShetabConfig(app_name="InlinedDI")
+    registry, di_graph = build_application_components(scan=[pkg_name], config=cfg)
+    build_res = build_compiled_artifacts(registry, output_dir=Path(".shetab"), di_graph=di_graph)
+    compiled_text = build_res.compiled_app_path.read_text(encoding="utf-8")
+
+    # Fast path must inline get_singleton + direct construction without RequestScope allocation.
+    assert "if not container.has_overrides:" in compiled_text
+    assert "container.get_singleton(" in compiled_text
+
+    spec = importlib.util.spec_from_file_location(
+        "generated_inline_di_app",
+        build_res.compiled_app_path,
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    compiled_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compiled_mod)
+
+    compiled_app = compiled_mod.create_compiled_app(cfg)
+    assert isinstance(compiled_app, Shetab)
+
+    async with compiled_app:
+        transport = httpx.ASGITransport(app=compiled_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r1 = await client.get("/inlined")
+            r2 = await client.get("/inlined")
+            with compiled_app.override(str, "overridden-nonce"):
+                r_ov = await client.get("/inlined")
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r_ov.status_code == 200
+
+    b1 = r1.json()
+    b2 = r2.json()
+    b_ov = r_ov.json()
+    assert b1["app"] == "InlinedDI"
+    assert b1["shared_req"] is True
+    assert b1["nonces"] == ["live-nonce", "live-nonce"]
+    assert b2["trace_seq"] == b1["trace_seq"] + 1
+    assert b_ov["nonces"] == ["overridden-nonce", "overridden-nonce"]

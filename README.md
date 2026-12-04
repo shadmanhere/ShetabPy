@@ -1,197 +1,267 @@
 # ShetabPy
 
-**An AOT-first, full-stack Python framework built for performance, developer experience, and deployment independence.**
+**An AOT-first, async-first, strictly typed Python web framework built directly on raw ASGI 3.0.**
 
-ShetabPy is an open-source Python framework by Desi Script, inspired by the developer experience of [Shetab](https://www.desiscript.com/shetab) and the build-time augmentation philosophy of frameworks like [Quarkus](https://quarkus.io/).
-
-It brings Ahead-of-Time (AOT) application processing, decorator-driven development, compile-time dependency injection, and first-class React and TypeScript integration into a unified development experience.
-
-ShetabPy is built around a simple philosophy:
+ShetabPy is an open-source Python framework by Desi Script, inspired by the developer experience of [Shetab](https://www.desiscript.com/shetab) and the build-time augmentation philosophy of [Quarkus](https://quarkus.io/).
 
 **Do more at build time. Keep runtime lean. Scale without rewriting.**
 
-## Vision
-
-Traditional application frameworks perform significant work at runtime, repeatedly resolving metadata, dependencies, routes, and application configuration.
-
-ShetabPy aims to shift as much of this work as possible to build time.
-
-By analyzing application structure and preparing the execution environment ahead of time, ShetabPy seeks to minimize runtime overhead while providing a productive, expressive development experience.
-
-But performance is only one part of the vision.
-
-An application should not be tied to a particular server, process model, or deployment infrastructure. Developers should be able to start with a single VPS and grow into distributed infrastructure and Kubernetes without rewriting their application.
-
-## Core Architectural Principles
-
-### 1. Ahead-of-Time First
-
-Application processing should happen at build time wherever possible.
-
-- AOT application compilation and optimization
-- Precomputed route registration and metadata
-- Compile-time dependency graph construction
-- Reduced runtime reflection and discovery
-- Optimized request handling and serialization
-
-The goal is predictable runtime behavior with minimal unnecessary overhead.
-
-### 2. Decorator-Driven Development
-
-Python decorators provide an expressive way to define application behavior.
-
-ShetabPy aims to use decorators for:
-
-- HTTP route definitions
-- Controller configuration
-- Dependency injection
-- Middleware registration
-- Application configuration
-- Request handling and validation
-
-The framework combines Python's expressive syntax with build-time processing rather than relying on expensive runtime discovery.
-
-### 3. Compile-Time Dependency Injection
-
-Dependency injection should be predictable, explicit, and optimized before application execution.
-
-ShetabPy aims to provide:
-
-- Compile-time dependency resolution
-- Interface-oriented dependency wiring
-- Defined dependency lifetimes
-- Application-scoped dependencies
-- Request-scoped dependencies
-- Transient dependencies
-- Reduced runtime container overhead
-
-The objective is to make dependency management convenient without sacrificing execution efficiency.
-
-### 4. Dual Execution Model
-
-Different deployment environments have different execution requirements.
-
-ShetabPy envisions two complementary execution models using the same application programming model.
-
-**Cold-Start Execution**
-
-Designed for request-isolated environments where an application process can be initialized for an individual request.
-
-Potential use cases include CGI-style hosting and environments where process isolation is desirable.
-
-**Persistent Worker Execution**
-
-Designed for long-running application processes that initialize the application once and handle multiple requests.
-
-Potential benefits include:
-
-- Reusing initialized application resources
-- Persistent dependency containers
-- Database connection pooling
-- Reduced application bootstrap overhead
-- Efficient asynchronous request handling
-
-Developers should be able to switch between execution models without modifying application business logic.
-
-### 5. Deployment Independence
-
-Application architecture should remain independent of deployment infrastructure.
-
-ShetabPy aims to support an evolutionary deployment path:
-
-| Environment | Deployment model |
-|---|---|
-| Standalone | Single VPS |
-| Multi-process | Multiple application workers |
-| Distributed | Multiple application servers |
-| Containerized | Docker deployments |
-| Orchestrated | Kubernetes deployments |
-
-The long-term objective is to make deployment behavior configurable through environment variables and deployment configuration rather than application-code changes.
-
-Developers should be able to scale their infrastructure as their applications grow without redesigning their applications.
-
-### 6. Full-Stack React Integration
-
-ShetabPy aims to provide a unified development experience for Python and React.
-
-Planned and targeted capabilities include:
-
-- First-class React integration
-- Server-Side Rendering (SSR)
-- Static Site Generation (SSG)
-- Incremental Static Regeneration (ISR)
-- Client-side hydration
-- TypeScript integration
-- Automatic TypeScript type generation
-
-The goal is to bridge the Python backend and modern frontend development without introducing unnecessary architectural complexity.
-
-## Developer Experience
-
-ShetabPy is designed to make application development expressive without making runtime execution dependent on expensive dynamic abstractions.
-
-The intended developer experience combines:
-
-- Python decorators for application definitions
-- Build-time application analysis
-- Predictable dependency injection
-- Unified backend and frontend development
-- Environment-driven configuration
-- Consistent development and production workflows
-
-## Runtime Philosophy
-
-ShetabPy distinguishes application logic from application execution.
-
-The same application should be capable of running under different execution models and deployment environments.
-
-The framework aims to manage the underlying concerns:
-
-- Application initialization
-- Worker lifecycle
-- Request lifecycle
-- Dependency lifecycle
-- Concurrency
-- Graceful shutdown
-- Health and readiness checks
-- Resource management
-
-Infrastructure-specific responsibilities, such as container orchestration, load balancing, and replica scheduling, should integrate with the runtime rather than become application-level concerns.
-
-## Technology Direction
-
-ShetabPy is built around the Python ecosystem while drawing inspiration from modern build-time-oriented frameworks.
-
-Its architectural direction includes:
-
-- Python for application development
-- Decorators for declarative configuration
-- AOT processing for build-time optimization
-- React for frontend development
-- TypeScript for frontend type safety
-- ASGI-oriented request handling
-- Container-friendly deployment architecture
-
-## Project Philosophy
-
-ShetabPy follows a few fundamental principles:
-
-1. **Build-time over runtime:** Resolve as much as possible before application execution.
-2. **Performance without complexity:** Avoid unnecessary runtime abstractions.
-3. **Developer experience matters:** Powerful architecture should remain approachable.
-4. **Deployment should be evolutionary:** Start small, scale progressively.
-5. **Application code should be portable:** Infrastructure changes should not require business logic rewrites.
-6. **One application, multiple execution models:** Execution strategy should not dictate application architecture.
-
-## About
-
-ShetabPy is an open-source project by **Desi Script**, exploring a different approach to Python application architecture.
-
-It draws inspiration from Shetab's AOT philosophy and modern frameworks such as Quarkus, while pursuing its own approach to Python development and execution.
-
-**ShetabPy — Python development, reimagined around AOT.**
+> **Status: v0.1 Backend & Runtime Foundation Implemented (Phases 1–7)**
+> Core ASGI 3.0 engine, AOT route & DI compilation (`shetabpy build`), dev watcher (`shetabpy dev`), strict middleware & security defaults, SQLAlchemy async + Alembic integration, TypeScript & OpenAPI 3.1 contract generation, and persistent/ephemeral deployment adapters are implemented and tested. Full-stack React SSR/SSG/ISR and WebSockets remain on the post-foundation roadmap (see [Roadmap](#roadmap)).
 
 ---
 
-*Note: This README describes the project's architectural direction and intended capabilities. Individual features and execution modes should be considered experimental or planned until implemented and documented.*
+## Key Features (v0.1 Foundation)
+
+- **Raw ASGI 3.0 Core (`No Starlette Runtime Dependency`):** Pure ASGI dispatch with a zero-buffering precomputed middleware pipeline, FIFO startup / LIFO shutdown lifecycle management, and `ContextVar`-isolated per-request metadata (`RequestContext`).
+- **Two-Pass AOT Compiler (`shetabpy build`):**
+  - Static AST pre-filtering skips unrelated modules during scanning.
+  - Emits standalone, strictly typed `.shetab/compiled_app.py`, `.shetab/manifest.json`, `.shetab/types.ts`, and `.shetab/openapi.json` artifacts.
+  - Preserves app-level `CORSConfig`, `SecurityHeadersConfig`, and custom middlewares automatically.
+  - Two-tier matcher: `O(1)` static path lookup + compact segment radix trie with automatic `405 Allow` headers.
+- **Compile-Time Validated Dependency Injection:**
+  - PEP 695 `Inject[T]` typing marker with `@Service` and `@Provider` decorators (`APPLICATION`, `REQUEST`, and `TRANSIENT` scopes).
+  - Build-time detection of missing providers, duplicates, dependency cycles, and direct/transitive captive dependencies (`APPLICATION -> REQUEST`).
+  - AOT inlining of non-generator DI subgraphs directly into compiled route handlers (with automatic fallback to `RequestScope` for test `app.override()` and generator teardown).
+- **Explicit Security & HTTP Abstractions:**
+  - Lightweight `Request`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse`, `RedirectResponse`, and `StreamingResponse` (including async & sync generators).
+  - Typed `Header`, `Cookie`, and `Form` parameter bindings, strict `CORSConfig`, defensive `SecurityHeadersConfig` (`nosniff`, `DENY`, `Referrer-Policy`), streaming `body_size_limit_middleware`, and `AuthBackend` / `require_auth` hooks.
+- **Async Database & Migrations (Optional `[db]` Extra):**
+  - Explicit `DatabaseConfig`, `SQLAlchemyDatabase` engine/session lifecycle with `NullPool` support for ephemeral/SQLite workloads, `create_sqlalchemy_providers`, `transaction()` savepoint context manager, and programmatic Alembic helpers.
+- **TypeScript & Static OpenAPI 3.1 Generation:**
+  - Generates TypeScript interfaces, enums, union/literal types, and typed `ApiRoutes` contracts plus static OpenAPI 3.1 JSON at build time with no runtime endpoint overhead.
+- **Dual Execution Model (`Persistent` & `Ephemeral`):**
+  - Run the exact same compiled artifact under multi-worker Uvicorn (`shetabpy start --workers 2`) with `/healthz` & `/readyz` probes and graceful request draining (`ShutdownController`), or inside cold-start serverless handlers (`EphemeralAdapter`).
+
+---
+
+## Requirements & Quickstart
+
+ShetabPy targets **Python 3.12+** and uses [`uv`](https://docs.astral.sh/uv/) for environment and dependency management.
+
+```bash
+# Clone and install development dependencies
+git clone <repo-url>
+cd ShetabPy
+uv sync
+
+# Scaffold a new project
+uv run shetabpy new my-api
+cd my-api
+uv sync
+
+# Run development server (auto-rebuilds .shetab/compiled_app.py on source edits)
+uv run shetabpy dev
+
+# Or validate & build production AOT artifacts directly
+uv run shetabpy check --scan examples.production_app
+uv run shetabpy build --scan examples.production_app
+uv run shetabpy start --workers 2
+```
+
+If you want SQLAlchemy async + Alembic database helpers in a consumer project:
+
+```bash
+uv add "shetabpy[db]"
+```
+
+---
+
+## Examples
+
+### 1. Routing, Validation & Compile-Time DI
+
+```python
+from __future__ import annotations
+
+from pydantic import BaseModel
+
+from shetabpy import (
+    GET,
+    POST,
+    Controller,
+    Inject,
+    Scope,
+    Service,
+    Shetab,
+    ShetabConfig,
+)
+
+
+class ItemIn(BaseModel):
+    name: str
+    qty: int
+
+
+class ItemOut(BaseModel):
+    id: int
+    name: str
+    app_name: str
+
+
+@Service(scope=Scope.APPLICATION)
+class AppInfo:
+    def __init__(self, config: Inject[ShetabConfig]) -> None:
+        self.name = config.app_name
+
+
+@Controller("/items")
+class ItemController:
+    def __init__(self, info: Inject[AppInfo]) -> None:
+        self.info = info
+
+    @POST("/", status_code=201)
+    async def create(self, payload: ItemIn) -> ItemOut:
+        return ItemOut(id=1, name=payload.name, app_name=self.info.name)
+
+    @GET("/{item_id}")
+    async def get_one(self, item_id: int, verbose: bool = False) -> dict[str, object]:
+        return {"id": item_id, "verbose": verbose, "app": self.info.name}
+
+
+app = Shetab(config=ShetabConfig(app_name="InventoryAPI"))
+```
+
+### 2. HTTP Bindings, CORS & Defensive Security Headers
+
+```python
+from typing import Annotated
+
+from shetabpy import (
+    GET,
+    CORSConfig,
+    Header,
+    Request,
+    SecurityHeadersConfig,
+    Shetab,
+)
+
+
+@GET("/inspect")
+async def inspect(
+    request: Request,
+    x_trace: Annotated[str | None, Header()] = None,
+) -> dict[str, object]:
+    return {"method": request.method, "path": request.path, "trace": x_trace}
+
+
+app = Shetab(
+    cors=CORSConfig(allow_origins=("https://app.example.com",), allow_credentials=True),
+    security_headers=SecurityHeadersConfig(),
+)
+```
+
+When you run `uv run shetabpy build --scan <module>`, the configured `CORSConfig`, `SecurityHeadersConfig`, and custom middlewares are automatically preserved inside `.shetab/compiled_app.py`.
+
+### 3. Production Health Checks & Ephemeral Adapter
+
+See the runnable examples included in the repository:
+
+| Example | Purpose |
+|---|---|
+| [examples/minimal_app.py](examples/minimal_app.py) | Minimal single-route ASGI application |
+| [examples/routing_app.py](examples/routing_app.py) | `@GET`, `@POST`, `@Controller`, `Router`, and Pydantic schemas |
+| [examples/di_app.py](examples/di_app.py) | `APPLICATION`, `REQUEST`, and `TRANSIENT` DI with generator teardown |
+| [examples/http_security_app.py](examples/http_security_app.py) | `Request`, `Header`, `Cookie`, `Form`, `StreamingResponse`, CORS & security headers |
+| [examples/database_app.py](examples/database_app.py) | Async SQLAlchemy + `transaction()` + DI integration |
+| [examples/production_app.py](examples/production_app.py) | `HealthRegistry` (`/healthz`, `/readyz`), `ShutdownController`, JSON logs, DI |
+| [examples/docker/Dockerfile](examples/docker/Dockerfile) | Multi-stage `uv` container building `.shetab/compiled_app.py` |
+| [examples/docker/docker-compose.yml](examples/docker/docker-compose.yml) | Containerized 2-worker production compose configuration |
+
+---
+
+## CLI Reference (`shetabpy`)
+
+Scan modules and output directory can also be configured in `pyproject.toml`:
+
+```toml
+[tool.shetabpy]
+scan = ["my_app"]
+output_dir = ".shetab"
+```
+
+| Command | Description |
+|---|---|
+| `shetabpy new <name>` | Scaffold a new project configured for `uv` and AOT builds |
+| `shetabpy check --scan <mod>` | Validate routes, signatures, conflicts, and the DI graph without writing files |
+| `shetabpy routes --scan <mod> [--json]` | Display discovered routes and handler targets |
+| `shetabpy generate types --scan <mod>` | Emit `.shetab/types.ts` and `.shetab/openapi.json` |
+| `shetabpy build --scan <mod>` | Emit `.shetab/compiled_app.py`, `manifest.json`, `types.ts`, and `openapi.json` |
+| `shetabpy dev --scan <mod>` | Watch source `.py` files, rebuild AOT artifacts on change, and reload Uvicorn |
+| `shetabpy start [--workers N]` | Serve `.shetab/compiled_app.py` (persistent Uvicorn workers or `--mode ephemeral`) |
+
+---
+
+## Benchmarks
+
+Reproducible in-process ASGI microbenchmarks comparing minimal raw ASGI, Starlette `1.10.0`, FastAPI `0.165.1`, ShetabPy in-memory, and ShetabPy AOT compiled dispatch (`benchmarks/bench_asgi.py`).
+
+Run locally:
+
+```bash
+uv sync --group bench
+uv run --group bench python benchmarks/bench_asgi.py --iterations 2000
+```
+
+Measured results (`2000` iterations + `150` warmup per scenario, Python 3.14.6 on Windows, in-process single-worker ASGI loop without TCP socket or database I/O):
+
+- Compilation timings: `in-memory = 3.58ms`, `aot-build = 20.19ms`
+
+| Scenario | Target | Throughput (req/s) | P50 (us) | P95 (us) | P99 (us) |
+|---|---|---:|---:|---:|---:|
+| `GET /static` | `minimal-asgi` | 774,053.8 | 1.2 | 1.3 | 1.6 |
+| `GET /static` | `shetabpy-aot` | **218,416.9** | **4.4** | **4.7** | **5.9** |
+| `GET /static` | `shetabpy-inmem` | 202,998.3 | 4.7 | 5.3 | 8.5 |
+| `GET /static` | `starlette` | 88,299.1 | 11.0 | 11.7 | 14.7 |
+| `GET /static` | `fastapi` | 18,874.8 | 50.0 | 67.9 | 104.9 |
+| `GET /items/42` | `minimal-asgi` | 326,583.9 | 3.0 | 3.1 | 3.2 |
+| `GET /items/42` | `shetabpy-aot` | **121,189.4** | **8.0** | **8.7** | **9.9** |
+| `GET /items/42` | `shetabpy-inmem` | 109,061.4 | 8.9 | 9.7 | 10.9 |
+| `GET /items/42` | `starlette` | 54,161.4 | 17.7 | 19.9 | 34.8 |
+| `GET /items/42` | `fastapi` | 13,926.2 | 68.9 | 84.7 | 120.3 |
+| `POST /submit` | `minimal-asgi` | 261,045.5 | 3.6 | 4.0 | 5.9 |
+| `POST /submit` | `shetabpy-aot` | **135,617.1** | **7.2** | **7.5** | **9.1** |
+| `POST /submit` | `shetabpy-inmem` | 125,673.1 | 7.7 | 8.2 | 9.8 |
+| `POST /submit` | `starlette` | 66,366.5 | 14.7 | 15.9 | 18.4 |
+| `POST /submit` | `fastapi` | 14,332.6 | 67.0 | 76.5 | 119.1 |
+| `GET /di` | `minimal-asgi` | 324,976.0 | 3.0 | 3.1 | 3.1 |
+| `GET /di` | `shetabpy-aot` | **197,260.1** | **4.9** | **5.0** | **5.1** |
+| `GET /di` | `shetabpy-inmem` | 123,543.7 | 7.8 | 8.3 | 13.8 |
+| `GET /di` | `starlette` | 76,203.2 | 11.9 | 20.2 | 31.7 |
+| `GET /di` | `fastapi` | 13,527.4 | 71.3 | 80.1 | 123.1 |
+
+> *Note:* In-process ASGI benchmarks isolate pure framework routing, DI resolution, request/response handling, and Pydantic validation overhead. End-to-end network throughput also depends on HTTP server parsing, TLS, network latency, and downstream database I/O.
+
+---
+
+## Development & Verification
+
+```bash
+uv run ruff format --check src tests examples benchmarks
+uv run ruff check src tests examples benchmarks
+uv run pyright
+uv run pytest -v
+```
+
+See [docs/architecture-assessment.md](docs/architecture-assessment.md) for architecture decisions and clean-layering invariants enforced by [tests/architecture/test_architecture.py](tests/architecture/test_architecture.py).
+
+---
+
+## Roadmap
+
+**Implemented (v0.1 Foundation):**
+- Core ASGI 3.0 runtime, lifecycle hooks, structured logging with secret redaction
+- Two-tier O(1) + radix routing & AST-filtered AOT compiler (`shetabpy build`, `dev`, `start`, `new`)
+- Compile-time DI validation & AOT DI graph inlining
+- CORS, security headers, streaming body limits, auth hooks
+- SQLAlchemy async + Alembic integration
+- TypeScript definitions & static OpenAPI 3.1 schema generation
+
+**Planned (Post-Foundation):**
+- Full-stack React integration (SSR, SSG, ISR, client-side hydration)
+- WebSocket & Server-Sent Events routing primitives
+- Dedicated CGI / cloud-provider serverless wrapper packages
+
+---
+
+**ShetabPy — Python web development, reimagined around AOT.**

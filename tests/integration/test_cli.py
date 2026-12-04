@@ -296,5 +296,6 @@ def test_cli_dev_start_and_new_commands(
     dev_target, dev_profile, dev_factory = recorded_calls[1]
     assert dev_target == "shetabpy.deployment.adapters:load_compiled_app_from_env"
     assert dev_profile.reload is True
+    assert dev_profile.reload_dirs == (".shetab",)
     assert dev_profile.port == 8088
     assert dev_factory is True

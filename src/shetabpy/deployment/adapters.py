@@ -30,6 +30,7 @@ class RuntimeProfile:
     port: int = 8000
     workers: int = 1
     reload: bool = False
+    reload_dirs: tuple[str, ...] = ()
     graceful_shutdown_timeout: float = 30.0
 
 
@@ -85,7 +86,7 @@ class PersistentWorkerAdapter:
             raise ConfigurationError(
                 "Multi-worker or reload mode requires an import string target (e.g. 'app:app')."
             )
-        return {
+        kwargs: dict[str, object] = {
             "app": app_target,
             "host": profile.host,
             "port": profile.port,
@@ -95,6 +96,9 @@ class PersistentWorkerAdapter:
             "timeout_graceful_shutdown": int(profile.graceful_shutdown_timeout),
             "factory": factory,
         }
+        if profile.reload and profile.reload_dirs:
+            kwargs["reload_dirs"] = list(profile.reload_dirs)
+        return kwargs
 
     @classmethod
     def run(
@@ -114,6 +118,9 @@ class PersistentWorkerAdapter:
             port=profile.port,
             workers=profile.workers,
             reload=profile.reload,
+            reload_dirs=list(profile.reload_dirs)
+            if profile.reload and profile.reload_dirs
+            else None,
             log_level=resolved_cfg.log_level.lower(),
             timeout_graceful_shutdown=int(profile.graceful_shutdown_timeout),
             factory=factory,

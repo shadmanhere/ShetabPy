@@ -107,6 +107,20 @@ async def send_json_bytes(
     extra_headers: ASGIHeaders = (),
 ) -> None:
     """Send a JSON ASGI response from pre-serialized UTF-8 bytes."""
+    if not extra_headers:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json; charset=utf-8"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+        return
+
     await send_bytes(
         send,
         status,

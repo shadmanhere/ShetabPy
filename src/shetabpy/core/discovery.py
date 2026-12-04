@@ -16,6 +16,7 @@ from typing import cast
 
 from shetabpy.di.providers import get_provider_metadata, get_service_metadata
 from shetabpy.exceptions import CompilationError
+from shetabpy.http.security import CORSConfig, SecurityHeadersConfig
 from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.router import Router
 
@@ -36,6 +37,28 @@ _SHETAB_DECORATOR_NAMES: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
+class MiddlewareRef:
+    """Reference to an ASGI middleware either by module symbol or source app slot."""
+
+    module: str
+    qualname: str
+    app_module: str | None = None
+    app_attr: str | None = None
+    app_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AppBuildSettings:
+    """App-level HTTP, security, and middleware settings captured from a Shetab instance."""
+
+    cors: CORSConfig | None = None
+    security_headers: SecurityHeadersConfig | None = None
+    middlewares: tuple[MiddlewareRef, ...] = ()
+    app_name: str | None = None
+    max_request_body_bytes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class DiscoveryResult:
     """Discovered route functions, controller classes, Routers, services, and providers."""
 
@@ -45,6 +68,7 @@ class DiscoveryResult:
     services: tuple[type[object], ...] = ()
     providers: tuple[Callable[..., object], ...] = ()
     router_origins: tuple[tuple[int, str, str], ...] = ()
+    app_settings: AppBuildSettings | None = None
     scanned_modules: tuple[str, ...] = ()
     skipped_modules: tuple[str, ...] = ()
 
@@ -77,6 +101,55 @@ def module_file_uses_shetab_decorators(file_path: Path) -> bool:
     return False
 
 
+def _extract_app_settings(
+    module: ModuleType,
+    attr_name: str,
+    app_obj: object,
+) -> AppBuildSettings | None:
+    if isinstance(app_obj, type) or getattr(app_obj, "_shetab_app_marker", False) is not True:
+        return None
+    cors = cast("CORSConfig | None", getattr(app_obj, "cors_config", None))
+    security_headers = cast(
+        "SecurityHeadersConfig | None",
+        getattr(app_obj, "security_headers_config", None),
+    )
+    raw_middlewares = cast("tuple[object, ...]", getattr(app_obj, "middlewares", ()))
+    mw_refs: list[MiddlewareRef] = []
+    for idx, mw in enumerate(raw_middlewares):
+        mw_mod = getattr(mw, "__module__", None)
+        mw_qual = getattr(mw, "__qualname__", None)
+        if (
+            isinstance(mw_mod, str)
+            and isinstance(mw_qual, str)
+            and "<locals>" not in mw_qual
+            and "." not in mw_qual
+        ):
+            mw_refs.append(MiddlewareRef(module=mw_mod, qualname=mw_qual))
+        else:
+            mw_refs.append(
+                MiddlewareRef(
+                    module=module.__name__,
+                    qualname=attr_name,
+                    app_module=module.__name__,
+                    app_attr=attr_name,
+                    app_index=idx,
+                )
+            )
+
+    cfg_obj = getattr(app_obj, "config", None)
+    app_name_raw = getattr(cfg_obj, "app_name", None)
+    app_name = app_name_raw if isinstance(app_name_raw, str) else None
+    max_body_raw = getattr(cfg_obj, "max_request_body_bytes", None)
+    max_body = max_body_raw if isinstance(max_body_raw, int) else None
+    return AppBuildSettings(
+        cors=cors,
+        security_headers=security_headers,
+        middlewares=tuple(mw_refs),
+        app_name=app_name,
+        max_request_body_bytes=max_body,
+    )
+
+
 def discover_from_module_object(
     module: ModuleType,
     *,
@@ -87,8 +160,11 @@ def discover_from_module_object(
     routers: list[Router] = []
     router_origins: list[tuple[int, str, str]] = []
     router_handler_ids: set[int] = set()
+    captured_app_settings: AppBuildSettings | None = None
 
     for attr_name, attr_value in vars(module).items():
+        if captured_app_settings is None:
+            captured_app_settings = _extract_app_settings(module, attr_name, attr_value)
         if isinstance(attr_value, Router) and id(attr_value) not in seen:
             seen.add(id(attr_value))
             routers.append(attr_value)
@@ -129,6 +205,7 @@ def discover_from_module_object(
         services=tuple(services),
         providers=tuple(providers),
         router_origins=tuple(router_origins),
+        app_settings=captured_app_settings,
         scanned_modules=(module.__name__,),
         skipped_modules=(),
     )
@@ -152,6 +229,7 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
     all_services: list[type[object]] = []
     all_providers: list[Callable[..., object]] = []
     all_router_origins: list[tuple[int, str, str]] = []
+    captured_app_settings: AppBuildSettings | None = None
     scanned: list[str] = []
     skipped: list[str] = []
 
@@ -197,6 +275,8 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
         all_services.extend(result.services)
         all_providers.extend(result.providers)
         all_router_origins.extend(result.router_origins)
+        if captured_app_settings is None and result.app_settings is not None:
+            captured_app_settings = result.app_settings
 
     return DiscoveryResult(
         functions=tuple(all_functions),
@@ -205,6 +285,7 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
         services=tuple(all_services),
         providers=tuple(all_providers),
         router_origins=tuple(all_router_origins),
+        app_settings=captured_app_settings,
         scanned_modules=tuple(scanned),
         skipped_modules=tuple(dict.fromkeys(skipped)),
     )

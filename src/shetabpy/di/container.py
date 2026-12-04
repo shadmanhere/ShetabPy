@@ -6,12 +6,14 @@ import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from types import TracebackType
-from typing import cast
+from typing import Final, cast
 
 from shetabpy.di.providers import ProviderSpec, inspect_service, token_label
 from shetabpy.di.resolver import DependencyGraph
 from shetabpy.di.scopes import Scope
 from shetabpy.exceptions import DIError, MissingProviderError
+
+UNSET: Final[object] = object()
 
 
 class RequestScope:
@@ -108,6 +110,15 @@ class DIContainer:
     def create_request_scope(self) -> RequestScope:
         """Create a new RequestScope bound to this container."""
         return RequestScope(self)
+
+    @property
+    def has_overrides(self) -> bool:
+        """Return True if any DI test overrides are currently active."""
+        return bool(self._overrides)
+
+    def get_singleton(self, token: object) -> object:
+        """Fast O(1) lookup for a cached APPLICATION singleton, or UNSET if uninitialized."""
+        return self._app_singletons.get(token, UNSET)
 
     def set_override_raw(self, token: object, replacement: object) -> None:
         """Directly assign an override entry for *token*."""

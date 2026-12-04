@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 
 
@@ -65,6 +65,16 @@ _current_request_context: ContextVar[RequestContext | None] = ContextVar(
 def get_request_context() -> RequestContext | None:
     """Return the active RequestContext for the current async task, if any."""
     return _current_request_context.get()
+
+
+def set_request_context(context: RequestContext) -> Token[RequestContext | None]:
+    """Bind *context* to the current async task and return the reset token."""
+    return _current_request_context.set(context)
+
+
+def reset_request_context(token: Token[RequestContext | None]) -> None:
+    """Restore the previous RequestContext using *token*."""
+    _current_request_context.reset(token)
 
 
 @contextmanager
