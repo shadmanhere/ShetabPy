@@ -56,8 +56,15 @@ Before Phase 1 implementation, the repository contained:
 - `shetabpy.http.middleware` & `shetabpy.http.security`: Precomputed onion middleware pipeline (`build_middleware_chain`), `cors_middleware`, `security_headers_middleware`, `body_size_limit_middleware`, and auth/authz extension hooks (`AuthBackend`, `AuthIdentity`, `auth_middleware`, `require_auth`).
 - `shetabpy.application.Shetab`: Precomputed pipeline wrapping error handling inside CORS and security headers so error responses also carry configured security/CORS headers.
 
-## 7. Remaining Phases Roadmap
+## 7. Phase 5 Implemented Scope
 
-- **Phase 5:** SQLAlchemy 2.x async engine/session providers and Alembic integration.
+- `pyproject.toml`: Added optional `[project.optional-dependencies] db` (`sqlalchemy[asyncio]`, `alembic`) while keeping core `shetabpy` dependencies ORM-agnostic.
+- `shetabpy.database.interfaces`: Immutable `DatabaseConfig` (`SHETAB_DB_*` env loading, pool settings, `use_null_pool`, `auto_commit`) and `DatabaseAdapter` protocol.
+- `shetabpy.database.integration`: `SQLAlchemyDatabase` managing `AsyncEngine` pooling (`StaticPool` for SQLite `:memory:`, `NullPool` when `use_null_pool=True`, configured pool sizing for production DBs), `async_sessionmaker`, lifecycle disposal, and `create_sqlalchemy_providers(...)` wiring `DatabaseConfig`, `SQLAlchemyDatabase`, `AsyncEngine`, `async_sessionmaker`, and request-scoped `AsyncSession` with deterministic rollback/close cleanup.
+- `shetabpy.database.transactions`: `transaction(session)` async context manager (top-level or nested savepoint) and typed Pydantic DTO mappers (`map_model`, `map_models`).
+- `shetabpy.database.alembic`: `build_alembic_config`, portable relative-path `render_alembic_env_template`, `upgrade_head`, and `downgrade`.
+
+## 8. Remaining Phases Roadmap
+
 - **Phase 6:** TypeScript definitions and static OpenAPI JSON (`shetabpy generate types`).
 - **Phase 7:** Persistent Worker + Ephemeral/Serverless adapters, `/healthz` & `/readyz`, Docker template, `shetabpy dev`/`start`, and comparative benchmarks.

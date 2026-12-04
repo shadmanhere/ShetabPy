@@ -109,21 +109,20 @@ class Shetab:
         if http_handler is not None:
             self._http_handler: HTTPHandler = http_handler
         else:
-            has_explicit_inputs = bool(
-                self._scan_modules
-                or self._functions
-                or self._controllers
-                or self._routers
-                or self._services
-                or self._providers
+            has_explicit_route_inputs = bool(
+                self._scan_modules or self._functions or self._controllers or self._routers
             )
-            if not has_explicit_inputs and auto_discover:
+            if not has_explicit_route_inputs and auto_discover:
                 discovered = discover_caller_module()
                 self._functions.extend(discovered.functions)
                 self._controllers.extend(discovered.controllers)
                 self._routers.extend(discovered.routers)
-                self._services.extend(discovered.services)
-                self._providers.extend(discovered.providers)
+                for svc in discovered.services:
+                    if svc not in self._services:
+                        self._services.append(svc)
+                for prov in discovered.providers:
+                    if prov not in self._providers:
+                        self._providers.append(prov)
             self._recompile_routes()
 
         self._pipeline: HTTPHandler = self._build_pipeline()
