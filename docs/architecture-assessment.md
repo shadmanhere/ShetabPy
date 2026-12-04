@@ -40,9 +40,16 @@ Before Phase 1 implementation, the repository contained:
 - `shetabpy.core.compiler`: Pre-compiled `TypeAdapter` JSON validation/serialization, thread-pool offloading for sync handlers, in-memory compilation (`compile_registry`), and AOT codegen emitting `.shetab/compiled_app.py` and `.shetab/manifest.json` without absolute paths.
 - `shetabpy.cli.main`: `shetabpy build`, `shetabpy check`, and `shetabpy routes` commands.
 
-## 5. Remaining Phases Roadmap
+## 5. Phase 3 Implemented Scope
 
-- **Phase 3:** PEP 695 `Inject[T]` DI, `@Service`/`@Provider`, `TRANSIENT`/`REQUEST`/`APPLICATION` scopes, captive/circular detection, and inlined factory codegen.
+- `shetabpy.di.scopes`: `Scope` (`TRANSIENT`, `REQUEST`, `APPLICATION`), PEP 695 `type Inject[T] = Annotated[T, _INJECT_MARKER]`, and `extract_inject_type` supporting both PEP 695 `TypeAliasType` and `Annotated` inspection.
+- `shetabpy.di.providers`: Metadata-only `@Service` (class registration, default `APPLICATION`, `provides=` interface binding) and `@Provider` (sync/async factories and sync/async `yield` generators) with zero global state.
+- `shetabpy.di.resolver`: `DependencyGraph` validating missing providers, circular dependency chains, direct/transitive captive dependencies (`APPLICATION -> ... -> REQUEST`), and topological startup ordering.
+- `shetabpy.di.container`: Instance-scoped `DIContainer`, `RequestScope` (`AsyncExitStack` LIFO teardown with `throw`/`athrow` exception propagation), and persistent/context-managed `app.override(...)` test overrides.
+- Integration with `shetabpy.routing.registry` (route + `@Controller` constructor `Inject[T]` support), `shetabpy.core.discovery`, `shetabpy.core.compiler` (in-memory + AOT `.shetab/compiled_app.py` and `manifest.json` DI wiring), `Shetab`, and `shetabpy check`/`build`.
+
+## 6. Remaining Phases Roadmap
+
 - **Phase 4:** Full `Request`/`Response` abstractions, Pydantic v2 `TypeAdapter` validation, async middleware, and core security defaults.
 - **Phase 5:** SQLAlchemy 2.x async engine/session providers and Alembic integration.
 - **Phase 6:** TypeScript definitions and static OpenAPI JSON (`shetabpy generate types`).

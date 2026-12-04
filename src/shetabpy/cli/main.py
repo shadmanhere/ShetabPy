@@ -9,7 +9,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from shetabpy.config import ShetabConfig
-from shetabpy.core.compiler import build_compiled_artifacts, build_registry
+from shetabpy.core.compiler import (
+    build_application_components,
+    build_compiled_artifacts,
+    build_registry,
+)
 from shetabpy.core.discovery import load_pyproject_scan_config
 from shetabpy.core.metadata import RouteDefinition
 from shetabpy.exceptions import ShetabError
@@ -75,10 +79,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
     scan_modules, output_dir = _resolve_scan_and_output(scan_arg, output_arg)
 
     config = ShetabConfig()
-    registry = build_registry(scan=scan_modules)
+    registry, di_graph = build_application_components(scan=scan_modules, config=config)
     result = build_compiled_artifacts(
         registry,
         output_dir=output_dir,
+        di_graph=di_graph,
         max_body_bytes=config.max_request_body_bytes,
     )
     print(
@@ -93,10 +98,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
     scan_arg: list[str] | None = getattr(args, "scan", None)
     scan_modules, _ = _resolve_scan_and_output(scan_arg)
 
-    registry = build_registry(scan=scan_modules)
+    registry, di_graph = build_application_components(scan=scan_modules)
     print(
-        f"Check passed: {len(registry.routes)} route(s) validated "
-        f"across {len(scan_modules)} target(s)."
+        f"Check passed: {len(registry.routes)} route(s) and "
+        f"{len(di_graph.providers)} provider(s) validated across {len(scan_modules)} target(s)."
     )
     return 0
 

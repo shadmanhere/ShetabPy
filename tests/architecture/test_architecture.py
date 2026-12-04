@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from shetabpy import GET, HTTPScope, Shetab, ShetabConfig
+from shetabpy import GET, HTTPScope, Inject, Scope, Service, Shetab, ShetabConfig
 from shetabpy.core import compiler, discovery
 from shetabpy.core.asgi import Send
 
@@ -114,3 +114,40 @@ async def test_no_route_discovery_or_recompilation_during_requests(
 
     assert response.status_code == 200
     assert response.json() == {"fast": True}
+
+
+@Service(scope=Scope.APPLICATION)
+class _IsolatedGreetingSvc:
+    def value(self) -> str:
+        return "real"
+
+
+class _FakeIsolatedGreetingSvc:
+    def value(self) -> str:
+        return "fake-a"
+
+
+async def test_di_overrides_and_containers_are_isolated_per_app_instance() -> None:
+    @GET("/svc")
+    async def endpoint(svc: Inject[_IsolatedGreetingSvc]) -> dict[str, str]:
+        return {"val": svc.value()}
+
+    app_a = Shetab(routes=[endpoint], services=[_IsolatedGreetingSvc], auto_discover=False)
+    app_b = Shetab(routes=[endpoint], services=[_IsolatedGreetingSvc], auto_discover=False)
+
+    app_a.override(_IsolatedGreetingSvc, _FakeIsolatedGreetingSvc)
+
+    async with app_a, app_b:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_a),
+            base_url="http://testserver",
+        ) as client_a:
+            resp_a = await client_a.get("/svc")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_b),
+            base_url="http://testserver",
+        ) as client_b:
+            resp_b = await client_b.get("/svc")
+
+    assert resp_a.json() == {"val": "fake-a"}
+    assert resp_b.json() == {"val": "real"}

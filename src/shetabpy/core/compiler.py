@@ -15,9 +15,13 @@ from uuid import UUID
 
 from pydantic import TypeAdapter, ValidationError
 
+from shetabpy.config import ShetabConfig
 from shetabpy.core.asgi import HTTPHandler, HTTPScope, Receive, Send, send_json_bytes
-from shetabpy.core.discovery import discover_from_modules
+from shetabpy.core.discovery import DiscoveryResult, discover_from_modules
 from shetabpy.core.metadata import ParamSpec, RouteDefinition
+from shetabpy.di.container import DIContainer
+from shetabpy.di.providers import token_label
+from shetabpy.di.resolver import DependencyGraph
 from shetabpy.exceptions import CompilationError, HTTPException
 from shetabpy.routing.matching import RouteMatcher
 from shetabpy.routing.registry import RouteRegistry
@@ -118,17 +122,14 @@ async def read_request_body(receive: Receive, *, max_bytes: int = 1_048_576) -> 
     return b"".join(chunks)
 
 
-def build_registry(
+def _populate_registry(
+    registry: RouteRegistry,
     *,
-    scan: Sequence[str] = (),
     functions: Sequence[Callable[..., object]] = (),
     controllers: Sequence[type[object]] = (),
     routers: Sequence[Router] = (),
-) -> RouteRegistry:
-    """Discover, validate, and freeze a RouteRegistry from all provided inputs."""
-    registry = RouteRegistry()
-    discovered = discover_from_modules(scan) if scan else None
-
+    discovered: DiscoveryResult | None = None,
+) -> None:
     all_functions: list[Callable[..., object]] = list(functions)
     all_controllers: list[type[object]] = list(controllers)
     all_routers: list[Router] = list(routers)
@@ -144,9 +145,104 @@ def build_registry(
         registry.add_controller(controller_cls)
     for router in all_routers:
         registry.add_router(router)
-
     registry.freeze()
+
+
+def build_registry(
+    *,
+    scan: Sequence[str] = (),
+    functions: Sequence[Callable[..., object]] = (),
+    controllers: Sequence[type[object]] = (),
+    routers: Sequence[Router] = (),
+) -> RouteRegistry:
+    """Discover, validate, and freeze a RouteRegistry from all provided inputs."""
+    registry = RouteRegistry()
+    discovered = discover_from_modules(scan) if scan else None
+    _populate_registry(
+        registry,
+        functions=functions,
+        controllers=controllers,
+        routers=routers,
+        discovered=discovered,
+    )
     return registry
+
+
+def build_di_graph(
+    registry: RouteRegistry,
+    *,
+    scan: Sequence[str] = (),
+    services: Sequence[type[object]] = (),
+    providers: Sequence[Callable[..., object]] = (),
+    config: ShetabConfig | None = None,
+    existing_graph: DependencyGraph | None = None,
+    discovered: DiscoveryResult | None = None,
+) -> DependencyGraph:
+    """Discover, register, and validate the DependencyGraph for *registry*."""
+    graph = existing_graph if existing_graph is not None else DependencyGraph()
+    resolved_config = config if config is not None else ShetabConfig()
+    if graph.get(ShetabConfig) is None:
+        graph.add_instance(ShetabConfig, resolved_config, replace=True)
+
+    scan_result = (
+        discovered if discovered is not None else (discover_from_modules(scan) if scan else None)
+    )
+
+    all_services: list[type[object]] = list(services)
+    all_providers: list[Callable[..., object]] = list(providers)
+    if scan_result is not None:
+        all_services.extend(scan_result.services)
+        all_providers.extend(scan_result.providers)
+
+    seen_tokens: set[int] = set()
+    for service_cls in all_services:
+        if id(service_cls) not in seen_tokens:
+            seen_tokens.add(id(service_cls))
+            graph.add_service(service_cls)
+    for provider_fn in all_providers:
+        if id(provider_fn) not in seen_tokens:
+            seen_tokens.add(id(provider_fn))
+            graph.add_provider(provider_fn)
+
+    required_tokens: list[object] = []
+    for route_def in registry.routes:
+        for param in route_def.di_params:
+            required_tokens.append(param.annotation)
+        for param in route_def.controller_di_params:
+            required_tokens.append(param.annotation)
+
+    graph.validate(required_tokens=required_tokens)
+    return graph
+
+
+def build_application_components(
+    *,
+    scan: Sequence[str] = (),
+    functions: Sequence[Callable[..., object]] = (),
+    controllers: Sequence[type[object]] = (),
+    routers: Sequence[Router] = (),
+    services: Sequence[type[object]] = (),
+    providers: Sequence[Callable[..., object]] = (),
+    config: ShetabConfig | None = None,
+) -> tuple[RouteRegistry, DependencyGraph]:
+    """Perform single-pass discovery and build validated RouteRegistry + DependencyGraph."""
+    discovered = discover_from_modules(scan) if scan else None
+    registry = RouteRegistry()
+    _populate_registry(
+        registry,
+        functions=functions,
+        controllers=controllers,
+        routers=routers,
+        discovered=discovered,
+    )
+    di_graph = build_di_graph(
+        registry,
+        services=services,
+        providers=providers,
+        config=config,
+        discovered=discovered,
+    )
+    return (registry, di_graph)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,12 +257,27 @@ class CompiledApplication:
 def _build_specialized_route_handler(
     route_def: RouteDefinition,
     *,
+    container: DIContainer | None = None,
     max_body_bytes: int,
 ) -> _CompiledDispatchFn:
-    controller_instance = route_def.controller_cls() if route_def.controller_cls else None
+    has_route_di = bool(route_def.di_params)
+    has_ctrl_di = bool(route_def.controller_di_params)
+    needs_di = has_route_di or has_ctrl_di
+
+    if needs_di and container is None:
+        raise CompilationError(
+            f"Route {route_def.method} {route_def.normalized_path!r} uses DI, "
+            "but no DIContainer was provided to the compiler."
+        )
+
+    static_controller_instance = (
+        route_def.controller_cls()
+        if route_def.controller_cls is not None and not has_ctrl_di
+        else None
+    )
     raw_callable: Callable[..., object] = (
-        getattr(controller_instance, route_def.handler.__name__)
-        if controller_instance is not None
+        getattr(static_controller_instance, route_def.handler.__name__)
+        if static_controller_instance is not None
         else route_def.handler
     )
 
@@ -184,16 +295,19 @@ def _build_specialized_route_handler(
     fallback_adapter: TypeAdapter[object] = TypeAdapter(object)
     path_params_spec = route_def.path_params
     query_params_spec = route_def.query_params
+    di_params_spec = route_def.di_params
+    ctrl_di_params_spec = route_def.controller_di_params
+    controller_cls = route_def.controller_cls
+    handler_name = route_def.handler.__name__
     body_param_spec = route_def.body_param
     status_code = route_def.status_code
     is_async = route_def.is_async
 
-    async def _dispatch(
+    async def _extract_http_kwargs(
         scope: HTTPScope,
         receive: Receive,
-        send: Send,
         path_params: dict[str, str],
-    ) -> None:
+    ) -> dict[str, object]:
         kwargs: dict[str, object] = {}
 
         for p_spec in path_params_spec:
@@ -237,13 +351,45 @@ def _build_specialized_route_handler(
                         error_code="validation_error",
                     ) from exc
 
-        if is_async:
-            result = await cast("Awaitable[object]", raw_callable(**kwargs))
-        else:
-            result = await asyncio.to_thread(raw_callable, **kwargs)
+        return kwargs
 
+    async def _dispatch(
+        scope: HTTPScope,
+        receive: Receive,
+        send: Send,
+        path_params: dict[str, str],
+    ) -> None:
+        kwargs = await _extract_http_kwargs(scope, receive, path_params)
         adapter = response_adapter if response_adapter is not None else fallback_adapter
-        encoded = adapter.dump_json(result)
+
+        if not needs_di:
+            if is_async:
+                result = await cast("Awaitable[object]", raw_callable(**kwargs))
+            else:
+                result = await asyncio.to_thread(raw_callable, **kwargs)
+            encoded = adapter.dump_json(result)
+            await send_json_bytes(send, status_code, encoded)
+            return
+
+        assert container is not None
+        async with container.create_request_scope() as req_scope:
+            target_callable = raw_callable
+            if has_ctrl_di and controller_cls is not None:
+                ctrl_kwargs: dict[str, object] = {}
+                for c_spec in ctrl_di_params_spec:
+                    ctrl_kwargs[c_spec.name] = await req_scope.resolve_token(c_spec.annotation)
+                ctrl_instance = controller_cls(**ctrl_kwargs)
+                target_callable = getattr(ctrl_instance, handler_name)
+
+            for d_spec in di_params_spec:
+                kwargs[d_spec.name] = await req_scope.resolve_token(d_spec.annotation)
+
+            if is_async:
+                result = await cast("Awaitable[object]", target_callable(**kwargs))
+            else:
+                result = await asyncio.to_thread(target_callable, **kwargs)
+            encoded = adapter.dump_json(result)
+
         await send_json_bytes(send, status_code, encoded)
 
     return _dispatch
@@ -252,6 +398,7 @@ def _build_specialized_route_handler(
 def compile_registry(
     registry: RouteRegistry,
     *,
+    container: DIContainer | None = None,
     max_body_bytes: int = 1_048_576,
 ) -> CompiledApplication:
     """Compile a frozen RouteRegistry into an O(1)+trie ASGI HTTPHandler."""
@@ -259,6 +406,7 @@ def compile_registry(
     matcher = registry.build_matcher(
         lambda route_def: _build_specialized_route_handler(
             route_def,
+            container=container,
             max_body_bytes=max_body_bytes,
         )
     )
@@ -329,6 +477,8 @@ _BUILTIN_TYPE_NAMES: dict[type[object], str] = {
 def _render_type_expr(annotation: object, imports: _ImportTracker) -> str:
     if annotation is None or annotation is NoneType:
         return "None"
+    if annotation is ShetabConfig:
+        return "ShetabConfig"
     if isinstance(annotation, type):
         builtin_name = _BUILTIN_TYPE_NAMES.get(annotation)
         if builtin_name is not None:
@@ -384,10 +534,17 @@ class BuildArtifactResult:
 def render_compiled_app_source(
     registry: RouteRegistry,
     *,
+    di_graph: DependencyGraph | None = None,
     max_body_bytes: int = 1_048_576,
 ) -> str:
     """Generate deterministic Python source code for pre-wired AOT request dispatch."""
     routes = registry.freeze()
+    has_di_providers = di_graph is not None and any(
+        spec.kind != "instance" for spec in di_graph.providers.values()
+    )
+    has_di_routes = any(r.di_params or r.controller_di_params for r in routes)
+    has_di = has_di_providers or has_di_routes
+
     imports = _ImportTracker()
     lines: list[str] = [
         '"""Auto-generated by `shetabpy build`. Do not edit manually."""',
@@ -395,7 +552,7 @@ def render_compiled_app_source(
         "from __future__ import annotations",
         "",
         "import asyncio",
-        "from collections.abc import Awaitable",
+        "from collections.abc import Awaitable, Callable",
         "from typing import cast",
         "",
         "from pydantic import TypeAdapter, ValidationError",
@@ -411,19 +568,58 @@ def render_compiled_app_source(
         "    parse_query_params,",
         "    read_request_body,",
         ")",
-        "from shetabpy.exceptions import HTTPException",
-        "from shetabpy.routing.matching import RouteMatcher",
-        "",
     ]
+    if has_di:
+        lines.append("from shetabpy.di import DIContainer, DependencyGraph")
+    lines.extend(
+        [
+            "from shetabpy.exceptions import HTTPException",
+            "from shetabpy.routing.matching import RouteMatcher",
+            "",
+        ]
+    )
 
     adapter_lines: list[str] = []
     controller_lines: list[str] = []
     handler_lines: list[str] = []
-    matcher_lines: list[str] = ["_MATCHER: RouteMatcher[object] = RouteMatcher()"]
+    matcher_lines: list[str] = []
+    di_lines: list[str] = []
+
+    if has_di:
+        di_lines.extend(
+            [
+                "def _build_di_graph(config: ShetabConfig) -> DependencyGraph:",
+                "    graph = DependencyGraph()",
+                "    graph.add_instance(ShetabConfig, config, replace=True)",
+            ]
+        )
+        if di_graph is not None:
+            for spec in sorted(di_graph.providers.values(), key=lambda s: token_label(s.token)):
+                if spec.kind == "instance":
+                    continue
+                sym = imports.add(spec.target_module, spec.target_qualname)
+                if spec.kind == "class":
+                    di_lines.append(f"    graph.add_service({sym})")
+                else:
+                    di_lines.append(f"    graph.add_provider({sym})")
+        required_exprs: list[str] = []
+        for route_def in routes:
+            for p in (*route_def.di_params, *route_def.controller_di_params):
+                required_exprs.append(_render_type_expr(p.annotation, imports))
+        if required_exprs:
+            di_lines.append(f"    graph.validate(required_tokens=[{', '.join(required_exprs)}])")
+        else:
+            di_lines.append("    graph.validate()")
+        di_lines.append("    return graph")
+        di_lines.append("")
 
     controller_aliases: dict[type[object], str] = {}
 
     for idx, route_def in enumerate(routes):
+        has_ctrl_di = bool(route_def.controller_di_params)
+        has_route_di = bool(route_def.di_params)
+        route_needs_di = has_ctrl_di or has_route_di
+
         handler_alias = (
             imports.add(route_def.controller_cls.__module__, route_def.controller_cls.__name__)
             if route_def.controller_cls is not None
@@ -431,13 +627,15 @@ def render_compiled_app_source(
         )
 
         call_target = handler_alias
-        if route_def.controller_cls is not None:
+        if route_def.controller_cls is not None and not has_ctrl_di:
             ctrl_alias = controller_aliases.get(route_def.controller_cls)
             if ctrl_alias is None:
                 ctrl_alias = f"_ctrl_{len(controller_aliases)}"
                 controller_aliases[route_def.controller_cls] = ctrl_alias
                 controller_lines.append(f"{ctrl_alias} = {handler_alias}()")
             call_target = f"{ctrl_alias}.{route_def.handler.__name__}"
+        elif route_def.controller_cls is not None and has_ctrl_di:
+            call_target = f"_ctrl_inst.{route_def.handler.__name__}"
 
         body_adapter_name: str | None = None
         if route_def.body_param is not None:
@@ -462,14 +660,15 @@ def render_compiled_app_source(
             adapter_lines.append(f"{resp_adapter_name}: TypeAdapter[object] = TypeAdapter(object)")
 
         fn_name = f"_route_{idx}"
+        indent = "    " if not has_di else "        "
         handler_lines.extend(
             [
-                f"async def {fn_name}(",
-                "    scope: HTTPScope,",
-                "    receive: Receive,",
-                "    send: Send,",
-                "    path_params: dict[str, str],",
-                ") -> None:",
+                f"{indent[:-4] if has_di else ''}async def {fn_name}(",
+                f"{indent}scope: HTTPScope,",
+                f"{indent}receive: Receive,",
+                f"{indent}send: Send,",
+                f"{indent}path_params: dict[str, str],",
+                f"{indent[:-4] if has_di else ''}) -> None:",
             ]
         )
 
@@ -477,79 +676,123 @@ def render_compiled_app_source(
         for p_spec in route_def.path_params:
             expr = _scalar_coercer_expr(p_spec, f"path_params[{p_spec.name!r}]")
             var_name = f"_p_{p_spec.name}"
-            handler_lines.append(f"    {var_name} = {expr}")
+            handler_lines.append(f"{indent}{var_name} = {expr}")
             call_args.append(f"{p_spec.name}={var_name}")
 
         if route_def.query_params:
-            handler_lines.append("    _query = parse_query_params(scope)")
+            handler_lines.append(f"{indent}_query = parse_query_params(scope)")
             for q_spec in route_def.query_params:
                 q_vals = f"_qvals_{q_spec.name}"
                 q_var = f"_q_{q_spec.name}"
-                handler_lines.append(f"    {q_vals} = _query.get({q_spec.name!r})")
-                handler_lines.append(f"    if not {q_vals}:")
+                handler_lines.append(f"{indent}{q_vals} = _query.get({q_spec.name!r})")
+                handler_lines.append(f"{indent}if not {q_vals}:")
                 if q_spec.required:
                     msg = repr(f"Missing required query parameter {q_spec.name!r}.")
                     handler_lines.append(
-                        f"        raise HTTPException(422, {msg}, error_code='validation_error')"
+                        f"{indent}    raise HTTPException("
+                        f"422, {msg}, error_code='validation_error')"
                     )
                 else:
                     default_expr = repr(q_spec.default) if q_spec.has_default else "None"
-                    handler_lines.append(f"        {q_var} = {default_expr}")
-                handler_lines.append("    else:")
+                    handler_lines.append(f"{indent}    {q_var} = {default_expr}")
+                handler_lines.append(f"{indent}else:")
                 coerced_q = _scalar_coercer_expr(q_spec, f"{q_vals}[-1]")
-                handler_lines.append(f"        {q_var} = {coerced_q}")
+                handler_lines.append(f"{indent}    {q_var} = {coerced_q}")
                 call_args.append(f"{q_spec.name}={q_var}")
 
         if route_def.body_param is not None and body_adapter_name is not None:
             b_spec = route_def.body_param
             handler_lines.append(
-                f"    _raw_body = await read_request_body(receive, max_bytes={max_body_bytes})"
+                f"{indent}_raw_body = await read_request_body(receive, max_bytes={max_body_bytes})"
             )
-            handler_lines.append("    if not _raw_body:")
+            handler_lines.append(f"{indent}if not _raw_body:")
             if b_spec.required:
                 msg = repr(f"Missing required request body for parameter {b_spec.name!r}.")
                 handler_lines.append(
-                    f"        raise HTTPException(422, {msg}, error_code='validation_error')"
+                    f"{indent}    raise HTTPException(422, {msg}, error_code='validation_error')"
                 )
             else:
                 b_default = repr(b_spec.default) if b_spec.has_default else "None"
-                handler_lines.append(f"        _body = {b_default}")
+                handler_lines.append(f"{indent}    _body = {b_default}")
+            err_msg = "f\"Request validation failed: {exc.errors()[0]['msg']}\""
             handler_lines.extend(
                 [
-                    "    else:",
-                    "        try:",
-                    f"            _body = {body_adapter_name}.validate_json(_raw_body)",
-                    "        except ValidationError as exc:",
-                    "            raise HTTPException(",
-                    "                422,",
-                    "                f\"Request validation failed: {exc.errors()[0]['msg']}\",",
-                    '                error_code="validation_error",',
-                    "            ) from exc",
+                    f"{indent}else:",
+                    f"{indent}    try:",
+                    f"{indent}        _body = {body_adapter_name}.validate_json(_raw_body)",
+                    f"{indent}    except ValidationError as exc:",
+                    f"{indent}        raise HTTPException(",
+                    f"{indent}            422,",
+                    f"{indent}            {err_msg},",
+                    f'{indent}            error_code="validation_error",',
+                    f"{indent}        ) from exc",
                 ]
             )
             call_args.append(f"{b_spec.name}=_body")
 
-        joined_args = ", ".join(call_args)
-        if route_def.is_async:
+        if route_needs_di:
+            handler_lines.append(f"{indent}async with container.create_request_scope() as _req:")
+            inner = f"{indent}    "
+            if has_ctrl_di:
+                ctrl_args: list[str] = []
+                for c_idx, c_spec in enumerate(route_def.controller_di_params):
+                    tok_expr = _render_type_expr(c_spec.annotation, imports)
+                    c_var = f"_cdep_{c_idx}"
+                    handler_lines.append(
+                        f"{inner}{c_var} = cast({tok_expr}, await _req.resolve_token({tok_expr}))"
+                    )
+                    ctrl_args.append(f"{c_spec.name}={c_var}")
+                handler_lines.append(f"{inner}_ctrl_inst = {handler_alias}({', '.join(ctrl_args)})")
+
+            for d_idx, d_spec in enumerate(route_def.di_params):
+                tok_expr = _render_type_expr(d_spec.annotation, imports)
+                d_var = f"_dep_{d_idx}"
+                handler_lines.append(
+                    f"{inner}{d_var} = cast({tok_expr}, await _req.resolve_token({tok_expr}))"
+                )
+                call_args.append(f"{d_spec.name}={d_var}")
+
+            joined_args = ", ".join(call_args)
+            if route_def.is_async:
+                handler_lines.append(
+                    f"{inner}_result = await cast("
+                    f"'Awaitable[object]', {call_target}({joined_args}))"
+                )
+            else:
+                handler_lines.append(
+                    f"{inner}_result = await asyncio.to_thread({call_target}"
+                    + (f", {joined_args}" if joined_args else "")
+                    + ")"
+                )
+            handler_lines.append(f"{inner}_encoded = {resp_adapter_name}.dump_json(_result)")
             handler_lines.append(
-                f"    _result = await cast('Awaitable[object]', {call_target}({joined_args}))"
+                f"{indent}await send_json_bytes(send, {route_def.status_code}, _encoded)"
             )
+            handler_lines.append("")
         else:
-            handler_lines.append(
-                f"    _result = await asyncio.to_thread({call_target}"
-                + (f", {joined_args}" if joined_args else "")
-                + ")"
+            joined_args = ", ".join(call_args)
+            if route_def.is_async:
+                handler_lines.append(
+                    f"{indent}_result = await cast('Awaitable[object]', "
+                    f"{call_target}({joined_args}))"
+                )
+            else:
+                handler_lines.append(
+                    f"{indent}_result = await asyncio.to_thread({call_target}"
+                    + (f", {joined_args}" if joined_args else "")
+                    + ")"
+                )
+            handler_lines.extend(
+                [
+                    f"{indent}_encoded = {resp_adapter_name}.dump_json(_result)",
+                    f"{indent}await send_json_bytes(send, {route_def.status_code}, _encoded)",
+                    "",
+                ]
             )
-        handler_lines.extend(
-            [
-                f"    _encoded = {resp_adapter_name}.dump_json(_result)",
-                f"    await send_json_bytes(send, {route_def.status_code}, _encoded)",
-                "",
-            ]
-        )
 
         matcher_lines.append(
-            f"_MATCHER.add({route_def.method!r}, {route_def.normalized_path!r}, {fn_name})"
+            f"{'    ' if has_di else ''}matcher.add("
+            f"{route_def.method!r}, {route_def.normalized_path!r}, {fn_name})"
         )
 
     lines.extend(imports.render_imports())
@@ -559,49 +802,104 @@ def render_compiled_app_source(
     if controller_lines:
         lines.extend(controller_lines)
         lines.append("")
-    lines.extend(handler_lines)
-    lines.extend(matcher_lines)
-    lines.extend(
-        [
-            "",
-            "async def _compiled_http_handler(",
-            "    scope: HTTPScope,",
-            "    receive: Receive,",
-            "    send: Send,",
-            ") -> None:",
-            "    match = _MATCHER.match(scope['method'], scope['path'])",
-            "    if match.status == 'matched' and match.target is not None:",
-            "        handler = cast(",
-            "            'Callable[[HTTPScope, Receive, Send, dict[str, str]], Awaitable[None]]',",
-            "            match.target,",
-            "        )",
-            "        await handler(scope, receive, send, match.path_params)",
-            "        return",
-            "    if match.status == 'method_not_allowed':",
-            "        raise HTTPException(",
-            "            405,",
-            "            f\"Method {scope['method']} not allowed for {scope['path']!r}.\",",
-            '            headers={"Allow": ", ".join(match.allowed_methods)},',
-            '            error_code="method_not_allowed",',
-            "        )",
-            "    raise HTTPException(404, 'Not Found', error_code='not_found')",
-            "",
-            "",
-            "def create_compiled_app(config: ShetabConfig | None = None) -> Shetab:",
-            '    """Instantiate a Shetab application backed by precompiled AOT handlers."""',
-            "    return Shetab(config=config, http_handler=_compiled_http_handler)",
-            "",
-            "",
-            "app = create_compiled_app()",
-            "",
-        ]
-    )
-    # Insert Callable import cleanly if needed in _compiled_http_handler cast.
-    return "\n".join(lines).replace(
-        "from collections.abc import Awaitable",
-        "from collections.abc import Awaitable, Callable",
-        1,
-    )
+
+    if not has_di:
+        lines.extend(handler_lines)
+        lines.append("matcher: RouteMatcher[object] = RouteMatcher()")
+        lines.extend(matcher_lines)
+        lines.extend(
+            [
+                "",
+                "async def _compiled_http_handler(",
+                "    scope: HTTPScope,",
+                "    receive: Receive,",
+                "    send: Send,",
+                ") -> None:",
+                "    match = matcher.match(scope['method'], scope['path'])",
+                "    if match.status == 'matched' and match.target is not None:",
+                "        handler = cast(",
+                "            'Callable[[HTTPScope, Receive, Send, dict[str, str]], "
+                "Awaitable[None]]',",
+                "            match.target,",
+                "        )",
+                "        await handler(scope, receive, send, match.path_params)",
+                "        return",
+                "    if match.status == 'method_not_allowed':",
+                "        raise HTTPException(",
+                "            405,",
+                "            f\"Method {scope['method']} not allowed for {scope['path']!r}.\",",
+                '            headers={"Allow": ", ".join(match.allowed_methods)},',
+                '            error_code="method_not_allowed",',
+                "        )",
+                "    raise HTTPException(404, 'Not Found', error_code='not_found')",
+                "",
+                "",
+                "def create_compiled_app(config: ShetabConfig | None = None) -> Shetab:",
+                '    """Instantiate a Shetab application backed by precompiled AOT handlers."""',
+                "    return Shetab(config=config, http_handler=_compiled_http_handler)",
+                "",
+                "",
+                "app = create_compiled_app()",
+                "",
+            ]
+        )
+    else:
+        lines.extend(di_lines)
+        lines.extend(
+            [
+                "def _build_matcher(container: DIContainer) -> RouteMatcher[object]:",
+                "    matcher: RouteMatcher[object] = RouteMatcher()",
+            ]
+        )
+        lines.extend(handler_lines)
+        lines.extend(matcher_lines)
+        lines.extend(
+            [
+                "    return matcher",
+                "",
+                "",
+                "def create_compiled_app(config: ShetabConfig | None = None) -> Shetab:",
+                '    """Instantiate a Shetab app backed by precompiled AOT handlers and DI."""',
+                "    resolved_config = config if config is not None else ShetabConfig()",
+                "    container = DIContainer(_build_di_graph(resolved_config))",
+                "    matcher = _build_matcher(container)",
+                "",
+                "    async def _compiled_http_handler(",
+                "        scope: HTTPScope,",
+                "        receive: Receive,",
+                "        send: Send,",
+                "    ) -> None:",
+                "        match = matcher.match(scope['method'], scope['path'])",
+                "        if match.status == 'matched' and match.target is not None:",
+                "            handler = cast(",
+                "                'Callable[[HTTPScope, Receive, Send, dict[str, str]], "
+                "Awaitable[None]]',",
+                "                match.target,",
+                "            )",
+                "            await handler(scope, receive, send, match.path_params)",
+                "            return",
+                "        if match.status == 'method_not_allowed':",
+                "            raise HTTPException(",
+                "                405,",
+                "                f\"Method {scope['method']} not allowed for {scope['path']!r}.\",",
+                '                headers={"Allow": ", ".join(match.allowed_methods)},',
+                '                error_code="method_not_allowed",',
+                "            )",
+                "        raise HTTPException(404, 'Not Found', error_code='not_found')",
+                "",
+                "    return Shetab(",
+                "        config=resolved_config,",
+                "        http_handler=_compiled_http_handler,",
+                "        container=container,",
+                "    )",
+                "",
+                "",
+                "app = create_compiled_app()",
+                "",
+            ]
+        )
+
+    return "\n".join(lines)
 
 
 def coerce_int(raw: str, param_name: str) -> int:
@@ -640,12 +938,30 @@ def coerce_uuid(raw: str, param_name: str) -> UUID:
         ) from exc
 
 
-def render_manifest_json(registry: RouteRegistry) -> str:
-    """Render deterministic static route manifest JSON using relative paths only."""
+def render_manifest_json(
+    registry: RouteRegistry,
+    *,
+    di_graph: DependencyGraph | None = None,
+) -> str:
+    """Render deterministic static route and DI manifest JSON using relative paths only."""
     routes = registry.freeze()
+    providers_payload: list[dict[str, object]] = []
+    if di_graph is not None:
+        for spec in sorted(di_graph.providers.values(), key=lambda s: token_label(s.token)):
+            providers_payload.append(
+                {
+                    "token": token_label(spec.token),
+                    "scope": str(spec.scope),
+                    "kind": spec.kind,
+                    "provider": f"{spec.target_module}:{spec.target_qualname}",
+                    "dependencies": [token_label(dep.token) for dep in spec.dependencies],
+                }
+            )
+
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "route_count": len(routes),
+        "provider_count": len(providers_payload),
         "routes": [
             {
                 "method": route_def.method,
@@ -657,11 +973,13 @@ def render_manifest_json(registry: RouteRegistry) -> str:
                 "handler": f"{route_def.handler_module}:{route_def.handler_qualname}",
                 "path_params": [p.name for p in route_def.path_params],
                 "query_params": [q.name for q in route_def.query_params],
+                "di_params": [token_label(d.annotation) for d in route_def.di_params],
                 "has_body": route_def.body_param is not None,
                 "source_file": route_def.source_file,
             }
             for route_def in routes
         ],
+        "providers": providers_payload,
     }
     return json.dumps(payload, indent=2) + "\n"
 
@@ -670,6 +988,7 @@ def build_compiled_artifacts(
     registry: RouteRegistry,
     *,
     output_dir: Path,
+    di_graph: DependencyGraph | None = None,
     max_body_bytes: int = 1_048_576,
 ) -> BuildArtifactResult:
     """Write compiled_app.py and manifest.json into *output_dir*."""
@@ -678,8 +997,12 @@ def build_compiled_artifacts(
     compiled_app_path = output_dir / "compiled_app.py"
     manifest_path = output_dir / "manifest.json"
 
-    compiled_source = render_compiled_app_source(registry, max_body_bytes=max_body_bytes)
-    manifest_source = render_manifest_json(registry)
+    compiled_source = render_compiled_app_source(
+        registry,
+        di_graph=di_graph,
+        max_body_bytes=max_body_bytes,
+    )
+    manifest_source = render_manifest_json(registry, di_graph=di_graph)
 
     compiled_app_path.write_text(compiled_source, encoding="utf-8")
     manifest_path.write_text(manifest_source, encoding="utf-8")

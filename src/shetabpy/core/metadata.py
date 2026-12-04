@@ -40,7 +40,7 @@ class ParamSpec:
     """Validated parameter binding specification for a compiled route."""
 
     name: str
-    kind: Literal["path", "query", "body"]
+    kind: Literal["path", "query", "body", "di"]
     annotation: object
     required: bool
     has_default: bool = False
@@ -69,5 +69,7 @@ class RouteDefinition:
     query_params: tuple[ParamSpec, ...]
     body_param: ParamSpec | None
     return_annotation: object
+    di_params: tuple[ParamSpec, ...] = ()
+    controller_di_params: tuple[ParamSpec, ...] = ()
     controller_cls: type[object] | None = None
     source_file: str | None = None

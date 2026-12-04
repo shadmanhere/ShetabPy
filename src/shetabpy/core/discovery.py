@@ -14,24 +14,38 @@ from pathlib import Path
 from types import ModuleType
 from typing import cast
 
+from shetabpy.di.providers import get_provider_metadata, get_service_metadata
 from shetabpy.exceptions import CompilationError
 from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.router import Router
 
 _SHETAB_DECORATOR_NAMES: frozenset[str] = frozenset(
-    {"GET", "POST", "PUT", "PATCH", "DELETE", "route", "Controller", "Router"}
+    {
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+        "route",
+        "Controller",
+        "Router",
+        "Service",
+        "Provider",
+    }
 )
 
 
 @dataclass(frozen=True, slots=True)
 class DiscoveryResult:
-    """Discovered route functions, controller classes, and Router instances."""
+    """Discovered route functions, controller classes, Routers, services, and providers."""
 
     functions: tuple[Callable[..., object], ...]
     controllers: tuple[type[object], ...]
     routers: tuple[Router, ...]
-    scanned_modules: tuple[str, ...]
-    skipped_modules: tuple[str, ...]
+    services: tuple[type[object], ...] = ()
+    providers: tuple[Callable[..., object], ...] = ()
+    scanned_modules: tuple[str, ...] = ()
+    skipped_modules: tuple[str, ...] = ()
 
 
 def module_file_uses_shetab_decorators(file_path: Path) -> bool:
@@ -81,30 +95,36 @@ def discover_from_module_object(
 
     functions: list[Callable[..., object]] = []
     controllers: list[type[object]] = []
+    services: list[type[object]] = []
+    providers: list[Callable[..., object]] = []
 
     for attr_value in vars(module).values():
         obj_id = id(attr_value)
-        if obj_id in seen or obj_id in router_handler_ids:
-            continue
         if isinstance(attr_value, type):
-            if (
-                getattr(attr_value, "__module__", None) == module.__name__
-                and get_controller_metadata(attr_value) is not None
-            ):
+            if getattr(attr_value, "__module__", None) != module.__name__:
+                continue
+            if obj_id not in seen and get_controller_metadata(attr_value) is not None:
                 seen.add(obj_id)
                 controllers.append(attr_value)
-        elif (
-            callable(attr_value)
-            and getattr(attr_value, "__module__", None) == module.__name__
-            and get_route_metadata(attr_value)
-        ):
-            seen.add(obj_id)
-            functions.append(attr_value)
+            elif obj_id not in seen and get_service_metadata(attr_value) is not None:
+                seen.add(obj_id)
+                services.append(attr_value)
+        elif callable(attr_value) and getattr(attr_value, "__module__", None) == module.__name__:
+            if obj_id in seen:
+                continue
+            if obj_id not in router_handler_ids and get_route_metadata(attr_value):
+                seen.add(obj_id)
+                functions.append(attr_value)
+            elif get_provider_metadata(attr_value) is not None:
+                seen.add(obj_id)
+                providers.append(attr_value)
 
     return DiscoveryResult(
         functions=tuple(functions),
         controllers=tuple(controllers),
         routers=tuple(routers),
+        services=tuple(services),
+        providers=tuple(providers),
         scanned_modules=(module.__name__,),
         skipped_modules=(),
     )
@@ -125,6 +145,8 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
     all_functions: list[Callable[..., object]] = []
     all_controllers: list[type[object]] = []
     all_routers: list[Router] = []
+    all_services: list[type[object]] = []
+    all_providers: list[Callable[..., object]] = []
     scanned: list[str] = []
     skipped: list[str] = []
 
@@ -167,11 +189,15 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
         all_functions.extend(result.functions)
         all_controllers.extend(result.controllers)
         all_routers.extend(result.routers)
+        all_services.extend(result.services)
+        all_providers.extend(result.providers)
 
     return DiscoveryResult(
         functions=tuple(all_functions),
         controllers=tuple(all_controllers),
         routers=tuple(all_routers),
+        services=tuple(all_services),
+        providers=tuple(all_providers),
         scanned_modules=tuple(scanned),
         skipped_modules=tuple(dict.fromkeys(skipped)),
     )

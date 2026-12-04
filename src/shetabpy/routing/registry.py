@@ -12,6 +12,7 @@ from uuid import UUID
 from pydantic import BaseModel, TypeAdapter
 
 from shetabpy.core.metadata import ParamSpec, RouteDefinition, RouteMetadata
+from shetabpy.di.scopes import extract_inject_type
 from shetabpy.exceptions import DuplicateRouteError, RouteValidationError
 from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.matching import (
@@ -77,19 +78,50 @@ def _relative_source_file(handler: Callable[..., object]) -> str | None:
     return None
 
 
-def _validate_controller_init(controller_cls: type[object]) -> None:
+def _extract_controller_di_params(controller_cls: type[object]) -> tuple[ParamSpec, ...]:
     if controller_cls.__init__ is object.__init__:
-        return
+        return ()
     sig = inspect.signature(controller_cls.__init__)
+    try:
+        hints = get_type_hints(controller_cls.__init__, include_extras=True)
+    except Exception as exc:
+        raise RouteValidationError(
+            f"Failed to resolve constructor type hints for controller "
+            f"{controller_cls.__qualname__!r}: {exc}"
+        ) from exc
+
     params = list(sig.parameters.values())[1:]
+    di_specs: list[ParamSpec] = []
     for param in params:
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
-        if param.default is inspect.Parameter.empty:
+        has_default = param.default is not inspect.Parameter.empty
+        default_val = param.default if has_default else None
+        if param.name not in hints:
+            if has_default:
+                continue
             raise RouteValidationError(
                 f"Controller {controller_cls.__qualname__!r} requires constructor argument "
-                f"{param.name!r}; zero-arg constructors are required prior to Phase 3 DI."
+                f"{param.name!r}; annotate with Inject[T] or provide a default value."
             )
+        is_inject, token = extract_inject_type(hints[param.name])
+        if is_inject:
+            di_specs.append(
+                ParamSpec(
+                    name=param.name,
+                    kind="di",
+                    annotation=token,
+                    required=not has_default,
+                    has_default=has_default,
+                    default=default_val,
+                )
+            )
+        elif not has_default:
+            raise RouteValidationError(
+                f"Controller {controller_cls.__qualname__!r} requires constructor argument "
+                f"{param.name!r}; annotate with Inject[T] or provide a default value."
+            )
+    return tuple(di_specs)
 
 
 def build_route_definition(
@@ -104,8 +136,9 @@ def build_route_definition(
     if not callable(handler):
         raise RouteValidationError(f"Route handler {handler!r} is not callable.")
 
+    controller_di_params: tuple[ParamSpec, ...] = ()
     if controller_cls is not None:
-        _validate_controller_init(controller_cls)
+        controller_di_params = _extract_controller_di_params(controller_cls)
 
     normalized_path = join_paths(prefix, metadata.path)
     path_param_names = extract_path_param_names(normalized_path)
@@ -132,6 +165,7 @@ def build_route_definition(
 
     path_specs_by_name: dict[str, ParamSpec] = {}
     query_specs: list[ParamSpec] = []
+    di_specs: list[ParamSpec] = []
     body_spec: ParamSpec | None = None
 
     for param in params:
@@ -149,8 +183,14 @@ def build_route_definition(
         annotation = hints[param.name]
         has_default = param.default is not inspect.Parameter.empty
         default_val = param.default if has_default else None
+        is_inject, di_token = extract_inject_type(annotation)
 
         if param.name in path_param_set:
+            if is_inject:
+                raise RouteValidationError(
+                    f"Path parameter {param.name!r} in {metadata.method} {normalized_path!r} "
+                    "cannot be annotated with Inject[T]."
+                )
             if not _is_supported_scalar(annotation):
                 raise RouteValidationError(
                     f"Path parameter {param.name!r} in {metadata.method} {normalized_path!r} "
@@ -163,6 +203,17 @@ def build_route_definition(
                 required=True,
                 has_default=has_default,
                 default=default_val,
+            )
+        elif is_inject:
+            di_specs.append(
+                ParamSpec(
+                    name=param.name,
+                    kind="di",
+                    annotation=di_token,
+                    required=not has_default,
+                    has_default=has_default,
+                    default=default_val,
+                )
             )
         elif _is_body_model(annotation):
             if metadata.method in {"GET", "DELETE"}:
@@ -245,6 +296,8 @@ def build_route_definition(
         query_params=tuple(query_specs),
         body_param=body_spec,
         return_annotation=return_annotation,
+        di_params=tuple(di_specs),
+        controller_di_params=controller_di_params,
         controller_cls=controller_cls,
         source_file=_relative_source_file(handler),
     )

@@ -102,5 +102,5 @@ def test_controller_with_required_init_args_rejected() -> None:
             return {"dep": self.dep}
 
     registry = RouteRegistry()
-    with pytest.raises(RouteValidationError, match="zero-arg constructors"):
+    with pytest.raises(RouteValidationError, match="Inject\\[T\\]"):
         registry.add_controller(NeedsDI)

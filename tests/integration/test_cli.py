@@ -82,3 +82,71 @@ def test_cli_check_fails_on_duplicate_routes(
     assert rc == 1
     err = capsys.readouterr().err
     assert "Duplicate route" in err
+
+
+def test_cli_check_fails_on_captive_dependency_and_build_succeeds_on_di_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bad_mod = "cli_captive_di"
+    (tmp_path / f"{bad_mod}.py").write_text(
+        """from __future__ import annotations
+
+from shetabpy import GET, Inject, Scope, Service
+
+
+@Service(scope=Scope.REQUEST)
+class ReqSvc:
+    pass
+
+
+@Service(scope=Scope.APPLICATION)
+class AppSvc:
+    def __init__(self, req: Inject[ReqSvc]) -> None:
+        self.req = req
+
+
+@GET("/")
+async def index(svc: Inject[AppSvc]) -> dict[str, str]:
+    return {"ok": "no"}
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    sys.modules.pop(bad_mod, None)
+
+    rc_bad = main(["check", "--scan", bad_mod])
+    assert rc_bad == 1
+    assert "Captive dependency" in capsys.readouterr().err
+
+    good_mod = "cli_good_di"
+    (tmp_path / f"{good_mod}.py").write_text(
+        """from __future__ import annotations
+
+from shetabpy import GET, Inject, Scope, Service
+
+
+@Service(scope=Scope.APPLICATION)
+class GoodSvc:
+    def label(self) -> str:
+        return "ok"
+
+
+@GET("/")
+async def index(svc: Inject[GoodSvc]) -> dict[str, str]:
+    return {"ok": svc.label()}
+""",
+        encoding="utf-8",
+    )
+    sys.modules.pop(good_mod, None)
+
+    rc_check = main(["check", "--scan", good_mod])
+    assert rc_check == 0
+    assert "provider(s) validated" in capsys.readouterr().out
+
+    rc_build = main(["build", "--scan", good_mod, "--output", ".shetab"])
+    assert rc_build == 0
+    assert (tmp_path / ".shetab" / "compiled_app.py").is_file()

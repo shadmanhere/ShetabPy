@@ -29,6 +29,26 @@ class DuplicateRouteError(CompilationError):
     """Raised when two routes conflict on the same HTTP method and path structure."""
 
 
+class DIError(CompilationError):
+    """Base exception for dependency injection configuration and resolution errors."""
+
+
+class MissingProviderError(DIError):
+    """Raised when a required dependency token has no registered provider."""
+
+
+class DuplicateProviderError(DIError):
+    """Raised when multiple providers are registered for the same dependency token."""
+
+
+class CircularDependencyError(DIError):
+    """Raised when a circular dependency chain is detected in the DI graph."""
+
+
+class CaptiveDependencyError(DIError):
+    """Raised when a longer-lived scope depends on a shorter-lived scope."""
+
+
 class HTTPException(ShetabError):
     """Structured HTTP error raised by handlers or framework components."""
 

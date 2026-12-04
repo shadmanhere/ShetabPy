@@ -1,4 +1,4 @@
-"""ShetabPy ASGI application entrypoint and request/exception dispatch."""
+"""ShetabPy ASGI application entrypoint, DI lifecycle wiring, and request dispatch."""
 
 from __future__ import annotations
 
@@ -20,11 +20,16 @@ from shetabpy.core.asgi import (
     is_lifespan_scope,
     send_json_bytes,
 )
-from shetabpy.core.compiler import CompiledApplication, build_registry, compile_registry
+from shetabpy.core.compiler import (
+    CompiledApplication,
+    build_application_components,
+    compile_registry,
+)
 from shetabpy.core.context import AppState, RequestContext, request_context_scope
 from shetabpy.core.discovery import discover_caller_module
 from shetabpy.core.lifecycle import LifecycleHook, LifecycleManager
 from shetabpy.core.metadata import RouteDefinition
+from shetabpy.di.container import DIContainer, OverrideHandle
 from shetabpy.exceptions import HTTPException, RouteValidationError, serialize_error
 from shetabpy.logging import configure_logging
 from shetabpy.routing.registry import RouteRegistry
@@ -34,7 +39,7 @@ ExceptionHandler = Callable[[HTTPScope, Exception, Send], Awaitable[None]]
 
 
 class Shetab:
-    """Core ASGI 3.0 application container with isolated per-instance state."""
+    """Core ASGI 3.0 application container with isolated per-instance state and DI."""
 
     def __init__(
         self,
@@ -46,6 +51,9 @@ class Shetab:
         routes: Sequence[Callable[..., object]] | None = None,
         routers: Sequence[Router] | None = None,
         controllers: Sequence[type[object]] | None = None,
+        services: Sequence[type[object]] | None = None,
+        providers: Sequence[Callable[..., object]] | None = None,
+        container: DIContainer | None = None,
         auto_discover: bool = True,
     ) -> None:
         if config is None:
@@ -67,31 +75,57 @@ class Shetab:
         self._functions: list[Callable[..., object]] = list(routes or ())
         self._controllers: list[type[object]] = list(controllers or ())
         self._routers: list[Router] = list(routers or ())
+        self._services: list[type[object]] = list(services or ())
+        self._providers: list[Callable[..., object]] = list(providers or ())
         self._scan_modules: tuple[str, ...] = tuple(scan or ())
         self._compiled: CompiledApplication | None = None
+        self.container: DIContainer = container if container is not None else DIContainer()
+        if self.container.graph.get(ShetabConfig) is None:
+            self.container.graph.add_instance(ShetabConfig, self.config, replace=True)
+
+        async def _di_startup() -> None:
+            await self.container.startup()
+
+        async def _di_shutdown() -> None:
+            await self.container.shutdown()
+
+        self.lifecycle.on_startup(_di_startup)
+        self.lifecycle.on_shutdown(_di_shutdown)
 
         if http_handler is not None:
             self._http_handler: HTTPHandler = http_handler
         else:
             has_explicit_inputs = bool(
-                self._scan_modules or self._functions or self._controllers or self._routers
+                self._scan_modules
+                or self._functions
+                or self._controllers
+                or self._routers
+                or self._services
+                or self._providers
             )
             if not has_explicit_inputs and auto_discover:
                 discovered = discover_caller_module()
                 self._functions.extend(discovered.functions)
                 self._controllers.extend(discovered.controllers)
                 self._routers.extend(discovered.routers)
+                self._services.extend(discovered.services)
+                self._providers.extend(discovered.providers)
             self._recompile_routes()
 
     def _recompile_routes(self) -> None:
-        registry = build_registry(
+        registry, di_graph = build_application_components(
             scan=self._scan_modules,
             functions=self._functions,
             controllers=self._controllers,
             routers=self._routers,
+            services=self._services,
+            providers=self._providers,
+            config=self.config,
         )
+        self.container.graph = di_graph
         compiled = compile_registry(
             registry,
+            container=self.container,
             max_body_bytes=self.config.max_request_body_bytes,
         )
         self._compiled = compiled
@@ -108,6 +142,42 @@ class Shetab:
         if self._compiled is None:
             return ()
         return self._compiled.registry.routes
+
+    def override(self, token: object, replacement: object) -> OverrideHandle:
+        """Override a DI token on this application instance (for isolated testing)."""
+        return self.container.override(token, replacement)
+
+    def clear_overrides(self) -> None:
+        """Clear all DI overrides registered on this application instance."""
+        self.container.clear_overrides()
+
+    def add_service(self, service_cls: type[object]) -> type[object]:
+        """Register an additional @Service class before startup."""
+        if self._explicit_http_handler:
+            raise RouteValidationError(
+                "Cannot call add_service() when a custom http_handler was explicitly provided."
+            )
+        if self.lifecycle.state == "running":
+            raise RouteValidationError(
+                "Cannot modify DI services while the application is running."
+            )
+        self._services.append(service_cls)
+        self._recompile_routes()
+        return service_cls
+
+    def add_provider(self, provider_fn: Callable[..., object]) -> Callable[..., object]:
+        """Register an additional @Provider factory before startup."""
+        if self._explicit_http_handler:
+            raise RouteValidationError(
+                "Cannot call add_provider() when a custom http_handler was explicitly provided."
+            )
+        if self.lifecycle.state == "running":
+            raise RouteValidationError(
+                "Cannot modify DI providers while the application is running."
+            )
+        self._providers.append(provider_fn)
+        self._recompile_routes()
+        return provider_fn
 
     def add_route(self, handler: Callable[..., object]) -> Callable[..., object]:
         """Register an additional decorated route handler before startup."""
