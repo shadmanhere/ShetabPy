@@ -1,0 +1,39 @@
+# ShetabPy — Phase 0 Repository & Architecture Assessment
+
+## 1. Repository Audit (Initial State)
+
+Before Phase 1 implementation, the repository contained:
+
+- `README.md`: Architectural vision describing AOT-first processing, decorator-driven routing, compile-time dependency injection, dual execution models (Persistent Worker vs. Ephemeral/Cold-Start), deployment independence, and future React/TypeScript integration.
+- `LICENSE`: Source-available copyright notice by Desi Script (all rights reserved; inspection and evaluation only).
+- `.gitignore`: Previously ignored only `temp/`.
+- **Source code & tooling:** None — greenfield repository with no `pyproject.toml`, Python package files, dependencies, or tests.
+
+## 2. Foundation Architecture Decisions
+
+1. **Tooling & Environment (`uv` + `hatchling`):** All package management, virtual environments, lockfiles (`uv.lock`), and tool execution run through `uv` targeting Python 3.12+.
+2. **Raw ASGI 3.0 HTTP Core:** Rather than wrapping Starlette, ShetabPy implements a minimal, strictly typed ASGI 3.0 core (`shetabpy.core.asgi`) so later AOT routing and compiled handlers avoid Starlette's per-request allocation and dispatch overhead.
+3. **Zero Global Mutable State:** `Shetab` instances own isolated configuration (`ShetabConfig`), `AppState`, `LifecycleManager`, loggers, and exception handlers. Per-request metadata uses `contextvars.ContextVar` (`RequestContext`).
+4. **Strict Static Typing & Fast Error Serialization:** All public and internal modules pass Pyright in `strict` mode without `Any` placeholders. Error envelopes serialize directly to UTF-8 `bytes` via a pre-built Pydantic v2 `TypeAdapter`.
+5. **Sensitive Log Redaction:** Structured JSON and text formatters redact secret/token/password/authorization fields automatically.
+
+## 3. Phase 1 Implemented Scope
+
+- `pyproject.toml` (`hatchling`, `pydantic`, `pydantic-settings`, `uvicorn`, `pytest`, `pytest-asyncio`, `httpx`, `ruff`, `pyright`).
+- `shetabpy.config.ShetabConfig` (`SHETAB_*` environment loading, frozen config, production error-masking guard).
+- `shetabpy.exceptions` (`ShetabError`, `ConfigurationError`, `LifecycleError`, `HTTPException`, `serialize_error`).
+- `shetabpy.logging` (`JsonLogFormatter`, `TextLogFormatter`, `redact_mapping`, `configure_logging`).
+- `shetabpy.core.asgi` (strict ASGI 3.0 types, `send_bytes`, `send_json_bytes`, `send_text`).
+- `shetabpy.core.context` (`AppState`, `RequestContext`, `request_context_scope`).
+- `shetabpy.core.lifecycle` (`LifecycleManager` with FIFO startup, rollback on startup failure, LIFO shutdown, and ASGI Lifespan 2.0 protocol).
+- `shetabpy.application.Shetab` (ASGI entrypoint, exception MRO resolution, safe 500 masking).
+- `examples/minimal_app.py` and unit/integration/architecture tests under `tests/`.
+
+## 4. Remaining Phases Roadmap
+
+- **Phase 2:** Metadata-only route decorators, AST-filtered discovery, radix/static registry, `.shetab/compiled_app.py` AOT codegen, and CLI (`shetab build`, `shetab check`, `shetab routes`).
+- **Phase 3:** PEP 695 `Inject[T]` DI, `@Service`/`@Provider`, `TRANSIENT`/`REQUEST`/`APPLICATION` scopes, captive/circular detection, and inlined factory codegen.
+- **Phase 4:** Full `Request`/`Response` abstractions, Pydantic v2 `TypeAdapter` validation, async middleware, and core security defaults.
+- **Phase 5:** SQLAlchemy 2.x async engine/session providers and Alembic integration.
+- **Phase 6:** TypeScript definitions and static OpenAPI JSON (`shetab generate types`).
+- **Phase 7:** Persistent Worker + Ephemeral/Serverless adapters, `/healthz` & `/readyz`, Docker template, `shetab dev`/`start`, and comparative benchmarks.
