@@ -35,37 +35,61 @@ ShetabPy is an open-source Python framework by Desi Script, inspired by the deve
 
 ---
 
-## Requirements & Quickstart
+## Quickstart (Using ShetabPy in Your App)
 
-ShetabPy targets **Python 3.12+** and uses [`uv`](https://docs.astral.sh/uv/) for environment and dependency management.
+ShetabPy targets **Python 3.12+** and uses [`uv`](https://docs.astral.sh/uv/) (plus `git` while pre-PyPI).
+
+### Scaffold a New Project (No Repo Clone Needed)
 
 ```bash
-# Clone and install development dependencies
-git clone <repo-url>
-cd ShetabPy
-uv sync
-
-# Scaffold a new project
-uv run shetabpy new my-api
+uvx --from "git+https://github.com/shadmanhere/ShetabPy.git" shetabpy new my-api
 cd my-api
+```
+
+Add GitHub as the package source in `my-api/pyproject.toml` (until `shetabpy` is published on PyPI):
+
+```toml
+[project]
+dependencies = ["shetabpy"]
+
+[tool.uv.sources]
+shetabpy = { git = "https://github.com/shadmanhere/ShetabPy.git", branch = "main" }
+# Or pin a release tag:
+# shetabpy = { git = "https://github.com/shadmanhere/ShetabPy.git", tag = "v0.1.0" }
+```
+
+Then install, develop, build, and run:
+
+```bash
 uv sync
 
 # Run development server (auto-rebuilds .shetab/compiled_app.py on source edits)
 uv run shetabpy dev
 
-# Or validate & build production AOT artifacts directly
-uv run shetabpy check --scan examples.production_app
-uv run shetabpy build --scan examples.production_app
+# Validate & build production AOT artifacts
+uv run shetabpy check
+uv run shetabpy build
 uv run shetabpy start --workers 2
 ```
 
-If you are developing against an unpublished local `ShetabPy` checkout, running `uv run shetabpy new my-api` from inside the repository automatically adds `[tool.uv.sources]` (`path = ".."`, `editable = true`) to `my-api/pyproject.toml`. If scaffolding outside the repo, pass `--shetabpy-path ../ShetabPy` (relative path).
-
-If you want SQLAlchemy async + Alembic database helpers in a consumer project:
+### Add to an Existing `uv` Project
 
 ```bash
-uv add "shetabpy[db]"
+uv add "git+https://github.com/shadmanhere/ShetabPy.git"
+
+# Optional SQLAlchemy async + Alembic database helpers
+uv add "shetabpy[db] @ git+https://github.com/shadmanhere/ShetabPy.git@main"
 ```
+
+### Updating & Migrating to PyPI Later
+
+`uv` locks the exact Git commit in `uv.lock`. To pull newer commits from `main`:
+
+```bash
+uv sync --upgrade-package shetabpy
+```
+
+Once published to PyPI, remove the `shetabpy = { git = ... }` line from `[tool.uv.sources]`, keep `"shetabpy>=0.1.0"` in `dependencies`, and run `uv sync` — no application code changes are required.
 
 ---
 
@@ -236,7 +260,38 @@ Measured results (`2000` iterations + `150` warmup per scenario, Python 3.14.6 o
 
 ---
 
-## Development & Verification
+## Contributing & Local Development
+
+If you are working on ShetabPy itself, running the built-in examples, or testing an app against local framework changes:
+
+```bash
+git clone https://github.com/shadmanhere/ShetabPy.git
+cd ShetabPy
+uv sync
+
+# Validate, build, and run one of the repository examples
+uv run shetabpy check --scan examples.production_app
+uv run shetabpy build --scan examples.production_app
+uv run shetabpy start --workers 2
+```
+
+### Local Editable Project Testing
+
+Running `shetabpy new` from inside the `ShetabPy` checkout automatically writes `[tool.uv.sources]` with `path = ".."` and `editable = true` into the scaffolded `pyproject.toml`:
+
+```bash
+uv run shetabpy new my-api
+cd my-api
+uv sync
+```
+
+If you scaffold outside the repository while developing locally, pass a relative path:
+
+```bash
+shetabpy new my-api --shetabpy-path ../ShetabPy
+```
+
+### Verification Checks
 
 ```bash
 uv run ruff format --check src tests examples benchmarks
