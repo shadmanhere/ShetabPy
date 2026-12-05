@@ -16,6 +16,7 @@ from shetabpy import (
     AuthBackend,
     AuthIdentity,
     Controller,
+    ImageConfig,
     Inject,
     Provider,
     React,
@@ -216,5 +217,6 @@ app = Shetab(
     middlewares=[auth_middleware(DemoAuthBackend())],
     security_headers=SecurityHeadersConfig(),
     templates=TemplateConfig(directories=("templates",)),
-    react=ReactConfig(frontend_dir="frontend", pages_dir="frontend/pages"),
+    react=ReactConfig(frontend_dir="frontend", pages_dir="frontend/pages", router=True),
+    images=ImageConfig(source_dirs=("public",)),
 )

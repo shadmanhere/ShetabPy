@@ -34,7 +34,8 @@ ShetabPy is an open-source Python framework by Desi Script, inspired by the deve
   - Choose `render="json" | "python" | "template" | "react" | "ssg"` per route inside a single `Shetab` application sharing DI, middleware, auth, security headers, and async SQLAlchemy sessions, with automatic content-aware HTML error pages and `HEAD` / `StaticMount` support.
   - **Native Python HTML (`render="python"`):** `HTML`, `SafeHTML`, `safe_html`, `escape_html`, `html_format`, and `StreamingHTMLResponse` with zero template or Node.js overhead.
   - **Jinja2 Templates (`render="template"`, optional `[templates]` extra):** Dev-mode `auto_reload` and AOT precompilation into `.shetab/templates/` (`jinja2.ModuleLoader`).
-  - **React SSR & Vite Hydration (`render="react"`):** Dual Vite client + SSR bundling, safe `<script id="__SHETAB_DATA__">` JSON hydration, React Error Boundaries, and persistent isolated `NodeSSRPool` workers.
+  - **React SSR, React Router DOM & File-Based Routing (`render="react"`):** Dual Vite client + SSR bundling, safe `<script id="__shetab_props__">` JSON hydration, Next.js Pages Router conventions (`index`, `[slug]`, `[...slug]`, `[[...slug]]`, `_layout.tsx`, `404.tsx`) via React Router DOM, React Error Boundaries, and persistent isolated `NodeSSRPool` workers.
+  - **Next.js-Style Image Optimization (`[images]` extra):** `/_shetab/image` Pillow endpoint with `Accept` AVIF/WebP negotiation, disk caching, single-flight concurrency, SSRF/SVG guards, React `<Image />` (`shetabpy/image`), and Python/Jinja2 `image_tag` helpers.
   - **Static Site Generation (`render="ssg"`):** Build-time pre-rendering across static and DI-injected `static_paths` (`shetabpy build --ssg`), served via O(1) static dispatch at runtime.
 - **Dual Execution Model (`Persistent` & `Ephemeral`):**
   - Run the exact same compiled artifact under multi-worker Uvicorn (`shetabpy start --workers 2`) with `/healthz` & `/readyz` probes and graceful request draining (`ShutdownController`), or inside cold-start serverless handlers (`EphemeralAdapter`).
@@ -197,7 +198,7 @@ See the runnable examples included in the repository:
 | [examples/di_app.py](examples/di_app.py) | `APPLICATION`, `REQUEST`, and `TRANSIENT` DI with generator teardown |
 | [examples/http_security_app.py](examples/http_security_app.py) | `Request`, `Header`, `Cookie`, `Form`, `StreamingResponse`, CORS & security headers |
 | [examples/database_app.py](examples/database_app.py) | Async SQLAlchemy + `transaction()` + DI integration |
-| [examples/multi_mode_app/app.py](examples/multi_mode_app/app.py) | Combined Python HTML, Jinja2, SSG, React SSR, and JSON API sharing auth & SQLite |
+| [examples/multi_mode_app/app.py](examples/multi_mode_app/app.py) | Combined Python HTML, Jinja2, SSG, React SSR + Router + `<Image />`, `/_shetab/image`, and JSON API |
 | [examples/production_app.py](examples/production_app.py) | `HealthRegistry` (`/healthz`, `/readyz`), `ShutdownController`, JSON logs, DI |
 | [examples/docker/Dockerfile](examples/docker/Dockerfile) | Multi-stage `uv` container building `.shetab/compiled_app.py` |
 | [examples/docker/docker-compose.yml](examples/docker/docker-compose.yml) | Containerized 2-worker production compose configuration |
@@ -327,7 +328,7 @@ See [docs/architecture-assessment.md](docs/architecture-assessment.md) for archi
 - CORS, security headers, streaming body limits, auth hooks
 - SQLAlchemy async + Alembic integration
 - TypeScript definitions & static OpenAPI 3.1 schema generation
-- Unified Multi-Mode Rendering: Native Python HTML (`SafeHTML`), Jinja2 AOT templates (`ModuleLoader`), React SSR + Vite client hydration (`NodeSSRPool`), Static Site Generation (`render="ssg"`), `StaticMount`, and HTML error pages ([docs/rendering.md](docs/rendering.md))
+- Unified Multi-Mode Rendering: Native Python HTML (`SafeHTML`), Jinja2 AOT templates (`ModuleLoader`), React SSR + Vite client hydration (`NodeSSRPool`), React Router DOM + Next.js Pages file-based routing, Next.js-style image optimization (`/_shetab/image` + `<Image />`), Static Site Generation (`render="ssg"`), `StaticMount`, and HTML error pages ([docs/rendering.md](docs/rendering.md))
 
 **Planned:**
 - Incremental Static Regeneration (ISR) / on-demand SSG revalidation

@@ -143,7 +143,7 @@ async def test_multi_mode_example_aot_build_and_full_request_lifecycle(
         assert r_created.status_code == 201
         assert r_created.json()["name"] == "Vite Hydration"
 
-        # 5. React SSR sharing the exact same DB + Auth + Security headers + Vite assets
+        # 5. React SSR sharing the exact same DB + Auth + Security headers + Vite assets + <Image />
         r_dash = await client.get(
             "/dashboard",
             headers={"Authorization": "Bearer demo-admin"},
@@ -153,9 +153,18 @@ async def test_multi_mode_example_aot_build_and_full_request_lifecycle(
         assert "Dashboard for" in r_dash.text
         assert "Admin" in r_dash.text
         assert "Vite Hydration" in r_dash.text
+        assert 'href="/dashboard"' in r_dash.text
+        assert "/_shetab/image?url=%2Fimages%2Fshetab-banner.png" in r_dash.text
         js_match = re.search(
             r'<script type="module" src="(/_shetab/assets/[^"]+\.js)"',
             r_dash.text,
         )
         assert js_match is not None
         assert (await client.get(js_match.group(1))).status_code == 200
+
+        r_img = await client.get(
+            "/_shetab/image?url=/images/shetab-banner.png&w=640&q=75",
+            headers={"Accept": "image/webp"},
+        )
+        assert r_img.status_code == 200
+        assert r_img.headers["content-type"] == "image/webp"
