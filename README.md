@@ -6,12 +6,12 @@ ShetabPy is an open-source Python framework by Desi Script, inspired by the deve
 
 **Do more at build time. Keep runtime lean. Scale without rewriting.**
 
-> **Status: v0.1 Runtime, AOT Compiler & Multi-Mode Rendering Implemented**
+> **Status: v0.2 — AOT Runtime, Multi-Mode Rendering & CLI Scaffolding**
 > Core ASGI 3.0 engine, AOT route & DI compilation (`shetabpy build`), dev watcher (`shetabpy dev`), strict middleware & security defaults, SQLAlchemy async + Alembic integration, TypeScript & OpenAPI 3.1 contract generation, persistent/ephemeral deployment adapters, and **Multi-Mode Rendering** (Native Python HTML, Precompiled Jinja2 Templates, React SSR + Vite Hydration, and Static Site Generation) are implemented and tested (see [docs/rendering.md](docs/rendering.md) and [Roadmap](#roadmap)).
 
 ---
 
-## Key Features (v0.1 Foundation)
+## Key Features
 
 - **Raw ASGI 3.0 Core (`No Starlette Runtime Dependency`):** Pure ASGI dispatch with a zero-buffering precomputed middleware pipeline, FIFO startup / LIFO shutdown lifecycle management, and `ContextVar`-isolated per-request metadata (`RequestContext`).
 - **Two-Pass AOT Compiler (`shetabpy build`):**
@@ -62,7 +62,7 @@ dependencies = ["shetabpy"]
 [tool.uv.sources]
 shetabpy = { git = "https://github.com/shadmanhere/ShetabPy.git", branch = "main" }
 # Or pin a release tag:
-# shetabpy = { git = "https://github.com/shadmanhere/ShetabPy.git", tag = "v0.1.0" }
+# shetabpy = { git = "https://github.com/shadmanhere/ShetabPy.git", tag = "v0.2.0" }
 ```
 
 Then install, develop, build, and run:
@@ -86,6 +86,7 @@ uv add "git+https://github.com/shadmanhere/ShetabPy.git"
 
 # Optional SQLAlchemy async + Alembic database helpers
 uv add "shetabpy[db] @ git+https://github.com/shadmanhere/ShetabPy.git@main"
+# Optional extras: [db], [templates], [images]
 ```
 
 ### Updating & Migrating to PyPI Later
@@ -97,7 +98,7 @@ uv sync --upgrade-package shetabpy
 uv run shetabpy skills update
 ```
 
-Once published to PyPI, remove the `shetabpy = { git = ... }` line from `[tool.uv.sources]`, keep `"shetabpy>=0.1.0"` in `dependencies`, and run `uv sync` — no application code changes are required.
+Once published to PyPI, remove the `shetabpy = { git = ... }` line from `[tool.uv.sources]`, keep `"shetabpy>=0.2.0"` in `dependencies`, and run `uv sync` — no application code changes are required.
 
 ---
 

@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-05
+
+**v0.2.0 Multi-Mode Rendering & CLI Scaffolding** release of ShetabPy.
+
+### Added
+
+#### Multi-Mode Rendering Core & Native Python HTML
+- Per-route `render="json" | "python" | "template" | "react" | "ssg"` configuration on `@GET`, `@POST`, `@PUT`, `@PATCH`, `@DELETE`, `@route`, `RouteDefinition`, and `Router`, backed by instance-scoped `RenderRegistry` and `RenderingConfig`.
+- Native Python HTML primitives (`HTML`, `SafeHTML`, `safe_html`, `escape_html`, `html_format`, `StreamingHTMLResponse`) with zero template or Node.js overhead.
+- Automatic content-aware HTML error pages (`404`/`422`/`500`) for HTML-rendered routes respecting `expose_error_details`, `CORSConfig`, `SecurityHeadersConfig`, and custom `@app.exception_handler` overrides.
+- `text/html` OpenAPI 3.1 route schemas and TypeScript page props contract generation in `.shetab/openapi.json` and `.shetab/types.ts`.
+
+#### Static File Serving & `HEAD` Support
+- Raw ASGI 3.0 `StaticFileResponder` with canonical path-traversal and symlink protection, `ETag` / `If-None-Match` (`304 Not Modified`), `Cache-Control`, MIME detection, and chunked async reads.
+- `StaticMount` prefix dispatch on `Shetab` and `.shetab/compiled_app.py`, plus HTTP `HEAD` dispatch support.
+
+#### Jinja2 Templates & AOT Precompilation (`[templates]` extra)
+- `Template`, `TemplateConfig`, and `JinjaTemplateEngine` with auto-escaping enabled by default, template inheritance, includes, macros, dev `auto_reload`, and template directory watching in `shetabpy dev`.
+- Build-time template discovery, validation, and AOT precompilation into `.shetab/templates/` (`jinja2.ModuleLoader`).
+
+#### React SSR, Vite Bundling & File-Based Routing
+- `React`, `ReactConfig`, and `ViteBundler` (`FrontendBundler`) emitting hashed client hydration bundles, `.vite/manifest.json`, and SSR bundles into `.shetab/assets/` and `.shetab/ssr/`.
+- Persistent stdio JSON-RPC `NodeSSRPool` managed by `LifecycleManager` with per-request timeouts, crash recovery/restarts, safe `<script type="application/json" id="__shetab_props__">` hydration, and React Error Boundaries.
+- React Router DOM and Next.js Pages file-based routing (`index`, `[slug]`, `[...slug]`, `[[...slug]]`, `_layout.tsx`, `404.tsx`, `discover_file_routes`, `FileRoute`, `FileRoutingManifest`).
+
+#### Next.js-Style Image Optimization (`[images]` extra)
+- `ImageConfig`, `ImageManifest`, `ImageMetadata`, and `ImageOptimizerResponder` serving `/_shetab/image` with Pillow `Accept` AVIF/WebP negotiation, disk caching, single-flight coalescing, `RemoteImagePattern` SSRF guards, and SVG CSP sandbox headers.
+- React `<Image />` component (`shetabpy/image`) and Python/Jinja2 `image_tag`, `build_image_url`, and `build_image_srcset` helpers.
+
+#### Static Site Generation (SSG)
+- `render="ssg"` routes with `DynamicSSGEngine` and DI-injected `static_paths` providers, rendered at build time (`shetabpy build [--no-ssg]`) into `.shetab/static/` and dispatched via O(1) static lookup in `.shetab/compiled_app.py`.
+
+#### CLI Scaffolding & Versioned AI Skills
+- Documented `.env.example` in the repository root and `shetabpy new` project scaffolds.
+- `shetabpy generate` (`g module|controller|service|repository|model`) scaffolding and sample `items` module in `shetabpy new`.
+- Versioned `.agents/skills/` scaffolding in `shetabpy new` and `shetabpy skills status|update` CLI management.
+
+#### Examples, Benchmarks & Documentation
+- Unified `examples/multi_mode_app/` demonstrating Python HTML, Jinja2, SSG, React SSR + Router + `<Image />`, `/_shetab/image`, and JSON API routes sharing DI, auth, and async SQLite.
+- Reproducible `benchmarks/bench_rendering.py` suite plus `docs/rendering.md` and `docs/rendering-roadmap.md`.
+
 ## [0.1.0] - 2026-12-04
 
 Initial **v0.1.0 Backend & Runtime Foundation** release of ShetabPy — an AOT-first, async-first, strictly typed Python web framework built directly on raw ASGI 3.0.

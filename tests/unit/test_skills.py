@@ -35,6 +35,14 @@ def test_build_skill_files_frontmatter_links_and_portability() -> None:
     for content in files.values():
         assert not abs_pattern.search(content)
 
+    files_v02 = build_skill_files("0.2.0")
+    assert "shetabpy/references/multi-mode-rendering.md" in files_v02
+    assert "multi-mode rendering" in files_v02["shetabpy/SKILL.md"].lower()
+    for match in re.findall(r"\./(references/[a-z0-9-]+\.md)", files_v02["shetabpy/SKILL.md"]):
+        assert f"shetabpy/{match}" in files_v02
+    for content in files_v02.values():
+        assert not abs_pattern.search(content)
+
 
 def test_install_inspect_and_idempotent_update(tmp_path: Path) -> None:
     initial_status = inspect_skills_status(tmp_path, target_version="0.1.0")

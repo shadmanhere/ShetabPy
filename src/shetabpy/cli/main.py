@@ -587,7 +587,7 @@ build-backend = "hatchling.build"
 name = "{raw_name}"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["shetabpy>=0.1.0"]
+dependencies = ["shetabpy>={__version__}"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/{pkg_name}"]

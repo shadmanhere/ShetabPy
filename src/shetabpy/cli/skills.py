@@ -31,6 +31,35 @@ VERSION_NOTES: dict[str, tuple[str, ...]] = {
         "Static TypeScript + OpenAPI 3.1 contract emission and Persistent/Ephemeral adapters.",
         "CLI scaffolding (`new`, `g module|controller|service|repository|model`, `skills update`).",
     ),
+    "0.2": (
+        (
+            "Unified multi-mode rendering (`render='json' | 'python' | 'template' | 'react' | "
+            "'ssg'`) with content-aware HTML error pages."
+        ),
+        (
+            "Native Python HTML (`HTML`, `SafeHTML`, `escape_html`, `StreamingHTMLResponse`), "
+            "`StaticMount`, and `HEAD` routing."
+        ),
+        (
+            "Optional `[templates]` extra (`Template`, `TemplateConfig`, `JinjaTemplateEngine`, "
+            "AOT precompilation via `ModuleLoader`)."
+        ),
+        (
+            "React SSR + Vite bundling (`React`, `ReactConfig`, `NodeSSRPool`), React Router "
+            "DOM + Next.js Pages file-based routing (`_layout.tsx`, `[slug]`, `[...slug]`, "
+            "`[[...slug]]`, `404.tsx`)."
+        ),
+        (
+            "Optional `[images]` extra (`ImageConfig`, `/_shetab/image`, `<Image />`, "
+            "`image_tag`) and build-time SSG (`render='ssg'`, `static_paths`, "
+            "`shetabpy build --ssg`)."
+        ),
+        (
+            "CLI scaffolding (`shetabpy new` sample `items` module + `.env.example`, "
+            "`shetabpy g module|controller|service|repository|model`, "
+            "`shetabpy skills status|update`)."
+        ),
+    ),
 }
 
 
@@ -182,6 +211,7 @@ Load these on demand when working in a specific subsystem:
 - [HTTP, Middleware & Security](./references/http-and-security.md)
 - [Database & Alembic](./references/database-and-alembic.md)
 - [Configuration, AOT Build & Deployment](./references/config-and-deployment.md)
+- [Multi-Mode Rendering & Images](./references/multi-mode-rendering.md)
 """
 
 
@@ -340,6 +370,48 @@ def _render_config_and_deployment_ref(version: str) -> str:
 """
 
 
+def _render_multi_mode_rendering_ref(version: str) -> str:
+    return f"""# Multi-Mode Rendering & Image Optimization (ShetabPy v{version})
+
+## Per-Route Render Modes
+
+Set `render=` on `@GET`/`@POST`/`@route` (`"json"`, `"python"`, `"template"`, `"react"`,
+`"ssg"`). HTML modes automatically emit auto-escaped HTML error pages for `HTTPException`
+and unhandled `500` responses while preserving CORS and security headers.
+
+## Native Python HTML (`render="python"`) & Static Mounts
+
+- Use `HTML`, `SafeHTML`, `safe_html`, `escape_html`, `html_format`, and
+  `StreamingHTMLResponse` with zero template or Node.js overhead.
+- Mount static directories with `StaticMount(prefix="/static", directory="public")`,
+  supporting `ETag` / `304`, `Cache-Control`, MIME resolution, and `HEAD` dispatch.
+
+## Jinja2 Templates (`render="template"`, `[templates]` extra)
+
+- Install `shetabpy[templates]` and configure `TemplateConfig(...)` on `Shetab(...)`.
+- Return `Template("page.html", {{"title": "Home"}})`. Dev mode uses `auto_reload`;
+  `shetabpy build` precompiles templates into `.shetab/templates/` (`ModuleLoader`).
+
+## React SSR & File-Based Routing (`render="react"`)
+
+- Configure `ReactConfig(...)` on `Shetab(...)` and return `React("Dashboard", props={{...}})`.
+- `ViteBundler` emits hashed client/SSR bundles into `.shetab/assets/` and `.shetab/ssr/`;
+  `NodeSSRPool` runs persistent stdio JSON-RPC workers via `LifecycleManager`.
+- Props serialize safely into `<script type="application/json" id="__shetab_props__">`.
+- File-based routing (with `react-router-dom`) supports `index`, `[slug]`, `[...slug]`,
+  `[[...slug]]`, `_layout.tsx`, and `404.tsx`.
+
+## Image Optimization (`[images]` extra) & SSG (`render="ssg"`)
+
+- Configure `ImageConfig(...)` to expose `/_shetab/image` with Pillow AVIF/WebP `Accept`
+  negotiation, disk caching, single-flight coalescing, and remote/SVG guards.
+- Use `<Image />` (`shetabpy/image`) in React or `image_tag` / `build_image_url` /
+  `build_image_srcset` in Python and Jinja2 templates.
+- For SSG, use `@GET("/blog/{{slug}}", render="ssg", static_paths=get_slugs)` and run
+  `shetabpy build` (or `--no-ssg`) to emit `.shetab/static/` for O(1) static dispatch.
+"""
+
+
 def build_skill_files(version: str = __version__) -> dict[str, str]:
     """Build all versioned ShetabPy skill files keyed by relative path under skills_dir."""
     return {
@@ -348,6 +420,7 @@ def build_skill_files(version: str = __version__) -> dict[str, str]:
         "shetabpy/references/http-and-security.md": _render_http_and_security_ref(version),
         "shetabpy/references/database-and-alembic.md": _render_database_and_alembic_ref(version),
         "shetabpy/references/config-and-deployment.md": _render_config_and_deployment_ref(version),
+        "shetabpy/references/multi-mode-rendering.md": _render_multi_mode_rendering_ref(version),
     }
 
 
