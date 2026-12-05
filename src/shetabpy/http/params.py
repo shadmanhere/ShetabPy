@@ -1,8 +1,15 @@
-"""Typed parameter binding markers for Header, Cookie, and URL-encoded Form inputs."""
+"""Typed parameter binding markers for Query, Header, Cookie, and URL-encoded Form inputs."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class Query:
+    """Annotated marker declaring a typed HTTP query parameter with optional wire alias."""
+
+    alias: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

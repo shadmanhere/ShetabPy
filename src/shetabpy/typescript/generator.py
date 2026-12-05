@@ -187,6 +187,8 @@ def collect_models_and_enums(
 
     if registry is not None:
         for route_def in registry.freeze():
+            if not route_def.include_in_schema:
+                continue
             for param in (
                 *route_def.path_params,
                 *route_def.query_params,
@@ -210,6 +212,9 @@ def collect_models_and_enums(
                 route_def.return_annotation
             ):
                 _collect_from_annotation(route_def.return_annotation, enums_seen, models_seen)
+            for resp_spec in route_def.responses:
+                if resp_spec.model is not None and not _is_response_type(resp_spec.model):
+                    _collect_from_annotation(resp_spec.model, enums_seen, models_seen)
 
     sorted_enums = tuple(sorted(enums_seen, key=lambda cls: cls.__name__))
     sorted_models = tuple(sorted(models_seen, key=lambda cls: cls.__name__))
@@ -254,7 +259,8 @@ def _render_params_object(params: tuple[ParamSpec, ...]) -> str:
     for p in params:
         opt = "?" if not p.required else ""
         ts_type = annotation_to_ts(p.annotation)
-        fields.append(f"{_format_ts_prop_name(p.name)}{opt}: {ts_type}")
+        wire_name = p.alias or p.name
+        fields.append(f"{_format_ts_prop_name(wire_name)}{opt}: {ts_type}")
     return "{ " + "; ".join(fields) + " }"
 
 
@@ -267,7 +273,11 @@ def _render_route_response_ts(route_def: RouteDefinition) -> str:
 
 def render_api_routes_interface(registry: RouteRegistry) -> str:
     """Render an export interface ApiRoutes mapping API route keys to typed contracts."""
-    routes = [r for r in registry.freeze() if r.render_mode not in HTML_RENDER_MODES]
+    routes = [
+        r
+        for r in registry.freeze()
+        if r.include_in_schema and r.render_mode not in HTML_RENDER_MODES
+    ]
     lines = ["export interface ApiRoutes {"]
     for route_def in routes:
         route_key = json.dumps(f"{route_def.method} {route_def.normalized_path}")
@@ -320,7 +330,11 @@ def render_typescript_definitions(
         sections.append(render_interface(model_cls))
 
     if registry is not None:
-        api_routes = [r for r in registry.freeze() if r.render_mode not in HTML_RENDER_MODES]
+        api_routes = [
+            r
+            for r in registry.freeze()
+            if r.include_in_schema and r.render_mode not in HTML_RENDER_MODES
+        ]
         if api_routes:
             sections.append(render_api_routes_interface(registry))
 

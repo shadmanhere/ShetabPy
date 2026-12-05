@@ -97,23 +97,23 @@ src/shetabpy/
 
 ## 3. Phased Implementation Plan
 
-### Phase 1 — Metadata Foundation, API Versioning, `Query` Alias & OpenAPI Extras
+### Phase 1 — Metadata Foundation, API Versioning, `Query` Alias & OpenAPI Extras *(Completed)*
 
 **Goal:** Establish the extended immutable metadata structures, API URI versioning, optional `Query(alias=...)` binding, and OpenAPI schema controls with zero runtime overhead.
 
-- [ ] **Metadata Extensions (`src/shetabpy/core/metadata.py`):**
+- [x] **Metadata Extensions (`src/shetabpy/core/metadata.py`):**
   - Add immutable `VersionMetadata`, `ResponseSpec` (status code + model/type + optional description), and extend `RouteMetadata`, `ControllerMetadata`, and `RouteDefinition` with `version`, `include_in_schema: bool = True`, and `responses: tuple[ResponseSpec, ...] = ()`.
-- [ ] **API Versioning (`src/shetabpy/routing/decorators.py`, `src/shetabpy/routing/router.py`, `src/shetabpy/routing/registry.py`):**
+- [x] **API Versioning (`src/shetabpy/routing/decorators.py`, `src/shetabpy/routing/router.py`, `src/shetabpy/routing/registry.py`):**
   - Support `version: str | None = None` on `@Controller`, `Router`, and route decorators plus optional `@Version("v1")` decorator.
   - Normalize version prefixes cleanly (e.g., `"1"` or `"v1"` -> `/v1/...` according to explicit normalization rules), preserve structural conflict detection (`DuplicateRouteError`), and verify route-level overrides against controller/router versions.
-- [ ] **Optional `Query(alias=...)` Marker (`src/shetabpy/http/params.py`, `src/shetabpy/routing/registry.py`, `src/shetabpy/core/compiler.py`):**
+- [x] **Optional `Query(alias=...)` Marker (`src/shetabpy/http/params.py`, `src/shetabpy/routing/registry.py`, `src/shetabpy/core/compiler.py`):**
   - Add `@dataclass(frozen=True, slots=True) class Query` supporting `alias: str | None = None` via `Annotated[T, Query(alias="page-size")]`.
   - Keep plain scalar query parameters working identically with zero boilerplate when `Query` is omitted.
-- [ ] **OpenAPI Extras & Manifest (`src/shetabpy/typescript/schemas.py`, `src/shetabpy/typescript/generator.py`, `src/shetabpy/core/compiler.py`, `src/shetabpy/cli/main.py`):**
+- [x] **OpenAPI Extras & Manifest (`src/shetabpy/typescript/schemas.py`, `src/shetabpy/typescript/generator.py`, `src/shetabpy/core/compiler.py`, `src/shetabpy/cli/main.py`):**
   - Respect `include_in_schema=False` in `.shetab/openapi.json` (and optionally `types.ts` contracts).
   - Emit additional status-code response schemas from `responses={404: ErrorResponse, ...}` lifting `$defs` into `components.schemas`.
   - Record version and schema visibility metadata in `.shetab/manifest.json` and display versioned paths cleanly in `shetabpy routes`.
-- [ ] **Tests:** Unit + integration tests for `@Version` / `version=`, `Query(alias=...)` parsing & validation, `include_in_schema=False`, `responses={...}` OpenAPI output, duplicate versioned route detection, and `.shetab/compiled_app.py` parity.
+- [x] **Tests:** Unit + integration tests for `@Version` / `version=`, `Query(alias=...)` parsing & validation, `include_in_schema=False`, `responses={...}` OpenAPI output, duplicate versioned route detection, and `.shetab/compiled_app.py` parity.
 
 ---
 

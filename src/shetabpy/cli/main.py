@@ -193,6 +193,8 @@ def _cmd_routes(args: argparse.Namespace) -> int:
                 "status_code": r.status_code,
                 "async": r.is_async,
                 "render_mode": r.render_mode or "json",
+                "version": r.version,
+                "include_in_schema": r.include_in_schema,
                 "tags": list(r.tags),
                 "handler": f"{r.handler_module}:{r.handler_qualname}",
             }

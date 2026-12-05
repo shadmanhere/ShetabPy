@@ -632,17 +632,18 @@ def _build_specialized_route_handler(
         if query_params_spec:
             query_map = parse_query_params(scope)
             for q_spec in query_params_spec:
-                values = query_map.get(q_spec.name)
+                q_key = q_spec.alias or q_spec.name
+                values = query_map.get(q_key)
                 if not values:
                     if q_spec.required:
-                        msg = f"Missing required query parameter {q_spec.name!r}."
+                        msg = f"Missing required query parameter {q_key!r}."
                         raise HTTPException(
                             422,
                             msg,
                             error_code="validation_error",
                             errors=(
                                 FieldError(
-                                    loc=("query", q_spec.name),
+                                    loc=("query", q_key),
                                     message=msg,
                                     type="missing",
                                 ),
@@ -653,7 +654,7 @@ def _build_specialized_route_handler(
                     kwargs[q_spec.name] = coerce_scalar(
                         values[-1],
                         q_spec.annotation,
-                        q_spec.name,
+                        q_key,
                         location="query",
                     )
 
@@ -1590,15 +1591,15 @@ def render_compiled_app_source(
         if route_def.query_params:
             handler_lines.append(f"{indent}_query = parse_query_params(scope)")
             for q_spec in route_def.query_params:
+                q_key = q_spec.alias or q_spec.name
                 q_vals = f"_qvals_{q_spec.name}"
                 q_var = f"_q_{q_spec.name}"
-                handler_lines.append(f"{indent}{q_vals} = _query.get({q_spec.name!r})")
+                handler_lines.append(f"{indent}{q_vals} = _query.get({q_key!r})")
                 handler_lines.append(f"{indent}if not {q_vals}:")
                 if q_spec.required:
-                    msg = repr(f"Missing required query parameter {q_spec.name!r}.")
+                    msg = repr(f"Missing required query parameter {q_key!r}.")
                     err_expr = (
-                        f"(FieldError(loc=('query', {q_spec.name!r}), "
-                        f"message={msg}, type='missing'),)"
+                        f"(FieldError(loc=('query', {q_key!r}), message={msg}, type='missing'),)"
                     )
                     handler_lines.append(
                         f"{indent}    raise HTTPException("
@@ -1623,8 +1624,7 @@ def render_compiled_app_source(
                 if h_spec.required:
                     msg = repr(f"Missing required header {h_key!r}.")
                     err_expr = (
-                        f"(FieldError(loc=('header', {h_key!r}), "
-                        f"message={msg}, type='missing'),)"
+                        f"(FieldError(loc=('header', {h_key!r}), message={msg}, type='missing'),)"
                     )
                     handler_lines.append(
                         f"{indent}    raise HTTPException("
@@ -1649,8 +1649,7 @@ def render_compiled_app_source(
                 if c_spec.required:
                     msg = repr(f"Missing required cookie {c_key!r}.")
                     err_expr = (
-                        f"(FieldError(loc=('cookie', {c_key!r}), "
-                        f"message={msg}, type='missing'),)"
+                        f"(FieldError(loc=('cookie', {c_key!r}), message={msg}, type='missing'),)"
                     )
                     handler_lines.append(
                         f"{indent}    raise HTTPException("
@@ -2384,10 +2383,13 @@ def render_manifest_json(
                 "tags": list(route_def.tags),
                 "handler": f"{route_def.handler_module}:{route_def.handler_qualname}",
                 "path_params": [p.name for p in route_def.path_params],
-                "query_params": [q.name for q in route_def.query_params],
+                "query_params": [q.alias or q.name for q in route_def.query_params],
                 "di_params": [token_label(d.annotation) for d in route_def.di_params],
                 "has_body": route_def.body_param is not None,
                 "render_mode": route_def.render_mode or "json",
+                "version": route_def.version,
+                "include_in_schema": route_def.include_in_schema,
+                "responses": [r.status_code for r in route_def.responses],
                 "source_file": route_def.source_file,
             }
             for route_def in routes

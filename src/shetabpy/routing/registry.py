@@ -11,17 +11,28 @@ from uuid import UUID
 
 from pydantic import BaseModel, TypeAdapter
 
-from shetabpy.core.metadata import HTML_RENDER_MODES, ParamSpec, RouteDefinition, RouteMetadata
+from shetabpy.core.metadata import (
+    HTML_RENDER_MODES,
+    ParamSpec,
+    ResponseSpec,
+    RouteDefinition,
+    RouteMetadata,
+)
 from shetabpy.di.scopes import extract_inject_type
 from shetabpy.exceptions import DuplicateRouteError, RouteValidationError
-from shetabpy.http.params import Cookie, Form, Header
+from shetabpy.http.params import Cookie, Form, Header, Query
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
 from shetabpy.rendering.html import SafeHTML
 from shetabpy.rendering.react.types import React
 from shetabpy.rendering.templates.engine import Template
 from shetabpy.rendering.types import RenderResult
-from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
+from shetabpy.routing.decorators import (
+    get_controller_metadata,
+    get_route_metadata,
+    get_version_metadata,
+    merge_responses,
+)
 from shetabpy.routing.matching import (
     RouteMatcher,
     extract_path_param_names,
@@ -126,14 +137,16 @@ def _is_render_return_type(annotation: object) -> bool:
     return False
 
 
-def _extract_http_marker(annotation: object) -> tuple[Header | Cookie | Form | None, object]:
+def _extract_http_marker(
+    annotation: object,
+) -> tuple[Query | Header | Cookie | Form | None, object]:
     current = annotation
     while get_origin(current) is Annotated:
         args = get_args(current)
         if not args:
             break
         for meta in args[1:]:
-            if isinstance(meta, (Header, Cookie, Form)):
+            if isinstance(meta, (Query, Header, Cookie, Form)):
                 return (meta, args[0])
         current = args[0]
     return (None, annotation)
@@ -209,6 +222,9 @@ def build_route_definition(
     router_module: str | None = None,
     router_name: str | None = None,
     router_entry_index: int | None = None,
+    parent_version: str | None = None,
+    parent_include_in_schema: bool | None = None,
+    parent_responses: tuple[ResponseSpec, ...] = (),
 ) -> RouteDefinition:
     """Validate *handler* + *metadata* and produce an immutable RouteDefinition."""
     if not callable(handler):
@@ -218,7 +234,27 @@ def build_route_definition(
     if controller_cls is not None:
         controller_di_params = _extract_controller_di_params(controller_cls)
 
-    normalized_path = join_paths(prefix, metadata.path)
+    func_ver = get_version_metadata(handler)
+    if (
+        metadata.version is not None
+        and func_ver is not None
+        and metadata.version != func_ver.version
+    ):
+        raise RouteValidationError(
+            f"Conflicting API versions on route {handler.__qualname__!r}: "
+            f"{metadata.version!r} vs {func_ver.version!r}."
+        )
+    route_version = (
+        metadata.version
+        if metadata.version is not None
+        else (func_ver.version if func_ver is not None else None)
+    )
+    resolved_version = route_version if route_version is not None else parent_version
+
+    base_path = join_paths(prefix, metadata.path)
+    normalized_path = (
+        join_paths(f"/{resolved_version}", base_path) if resolved_version is not None else base_path
+    )
     path_param_names = extract_path_param_names(normalized_path)
     path_param_set = set(path_param_names)
 
@@ -273,7 +309,7 @@ def build_route_definition(
             if is_inject or http_marker is not None or unwrapped_ann is Request:
                 raise RouteValidationError(
                     f"Path parameter {param.name!r} in {metadata.method} {normalized_path!r} "
-                    "cannot be annotated with Inject[T], Request, Header, Cookie, or Form."
+                    "cannot be annotated with Inject[T], Request, Query, Header, Cookie, or Form."
                 )
             if not _is_supported_scalar(annotation):
                 raise RouteValidationError(
@@ -309,6 +345,36 @@ def build_route_definition(
                     required=not has_default,
                     has_default=has_default,
                     default=default_val,
+                )
+            )
+        elif isinstance(http_marker, Query):
+            raw_alias = http_marker.alias
+            if raw_alias is not None:
+                stripped_alias = raw_alias.strip()
+                if not stripped_alias:
+                    raise RouteValidationError(
+                        f"Query parameter {param.name!r} in {metadata.method} {normalized_path!r} "
+                        "cannot have an empty alias."
+                    )
+            else:
+                stripped_alias = None
+            ok, scalar_type = _is_optional_scalar(marker_inner)
+            if not ok or scalar_type is None:
+                raise RouteValidationError(
+                    f"Query parameter {param.name!r} in {metadata.method} {normalized_path!r} "
+                    f"has unsupported type {marker_inner!r}."
+                )
+            unwrapped_inner = _unwrap_annotated(marker_inner)
+            allows_none = get_origin(unwrapped_inner) in (Union, UnionType)
+            query_specs.append(
+                ParamSpec(
+                    name=param.name,
+                    kind="query",
+                    annotation=scalar_type,
+                    required=not has_default and not allows_none,
+                    has_default=has_default,
+                    default=default_val,
+                    alias=stripped_alias,
                 )
             )
         elif isinstance(http_marker, Header):
@@ -423,6 +489,16 @@ def build_route_definition(
             f"function parameter(s) for path placeholder(s): {', '.join(missing_path_params)}."
         )
 
+    seen_query_keys: set[str] = set()
+    for q_spec in query_specs:
+        wire_name = q_spec.alias or q_spec.name
+        if wire_name in seen_query_keys:
+            raise RouteValidationError(
+                f"Duplicate query parameter wire name {wire_name!r} in route "
+                f"{metadata.method} {normalized_path!r} ({handler.__qualname__})."
+            )
+        seen_query_keys.add(wire_name)
+
     ordered_path_specs = tuple(path_specs_by_name[name] for name in path_param_names)
 
     if metadata.render == "ssg":
@@ -499,6 +575,27 @@ def build_route_definition(
                 f"{metadata.method} {normalized_path!r} ({handler.__qualname__}): {exc}"
             ) from exc
 
+    resolved_include_in_schema = (
+        metadata.include_in_schema
+        if metadata.include_in_schema is not None
+        else (parent_include_in_schema if parent_include_in_schema is not None else True)
+    )
+    resolved_responses = merge_responses(parent_responses, metadata.responses)
+    for resp_spec in resolved_responses:
+        if (
+            resp_spec.model is not None
+            and resp_spec.model is not type(None)
+            and not _is_render_return_type(resp_spec.model)
+        ):
+            try:
+                TypeAdapter(cast("type[object]", resp_spec.model))
+            except Exception as exc:
+                raise RouteValidationError(
+                    f"Invalid response model {resp_spec.model!r} for status "
+                    f"{resp_spec.status_code} on route {metadata.method} "
+                    f"{normalized_path!r} ({handler.__qualname__}): {exc}"
+                ) from exc
+
     merged_tags = tuple(dict.fromkeys((*extra_tags, *metadata.tags)))
     route_name = metadata.name or handler.__name__
     is_async = inspect.iscoroutinefunction(handler)
@@ -535,6 +632,9 @@ def build_route_definition(
         source_file=_relative_source_file(handler),
         render_mode=metadata.render,
         static_paths=metadata.static_paths,
+        version=resolved_version,
+        include_in_schema=resolved_include_in_schema,
+        responses=resolved_responses,
     )
 
 
@@ -585,8 +685,27 @@ class RouteRegistry:
     def add_controller(self, controller_cls: type[object]) -> None:
         """Inspect and register all decorated route methods on a @Controller class."""
         ctrl_meta = get_controller_metadata(controller_cls)
+        ctrl_ver_meta = get_version_metadata(controller_cls)
+        if (
+            ctrl_meta is not None
+            and ctrl_meta.version is not None
+            and ctrl_ver_meta is not None
+            and ctrl_meta.version != ctrl_ver_meta.version
+        ):
+            raise RouteValidationError(
+                f"Conflicting API versions on controller {controller_cls.__qualname__!r}: "
+                f"{ctrl_meta.version!r} vs {ctrl_ver_meta.version!r}."
+            )
+
         prefix = ctrl_meta.prefix if ctrl_meta is not None else ""
         tags = ctrl_meta.tags if ctrl_meta is not None else ()
+        parent_version = (
+            ctrl_meta.version
+            if ctrl_meta is not None and ctrl_meta.version is not None
+            else (ctrl_ver_meta.version if ctrl_ver_meta is not None else None)
+        )
+        parent_include = ctrl_meta.include_in_schema if ctrl_meta is not None else None
+        parent_responses = ctrl_meta.responses if ctrl_meta is not None else ()
 
         for attr_name in controller_cls.__dict__:
             raw_attr = controller_cls.__dict__[attr_name]
@@ -601,6 +720,9 @@ class RouteRegistry:
                         prefix=prefix,
                         extra_tags=tags,
                         controller_cls=controller_cls,
+                        parent_version=parent_version,
+                        parent_include_in_schema=parent_include,
+                        parent_responses=parent_responses,
                     )
                 )
 
@@ -622,6 +744,9 @@ class RouteRegistry:
                     router_module=router_module,
                     router_name=router_name,
                     router_entry_index=idx,
+                    parent_version=entry.version,
+                    parent_include_in_schema=entry.include_in_schema,
+                    parent_responses=entry.responses,
                 )
             )
 

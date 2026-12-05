@@ -15,6 +15,24 @@ HTML_RENDER_MODES: frozenset[str] = frozenset({"python", "template", "react", "s
 
 ROUTE_META_ATTR = "__shetab_meta__"
 CONTROLLER_META_ATTR = "__shetab_controller_meta__"
+VERSION_META_ATTR = "__shetab_version_meta__"
+
+
+@dataclass(frozen=True, slots=True)
+class VersionMetadata:
+    """Immutable API version metadata attached by @Version onto a route or controller."""
+
+    version: str
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseSpec:
+    """Immutable OpenAPI additional response specification for a status code."""
+
+    status_code: int
+    model: object | None = None
+    description: str | None = None
+    media_type: str = "application/json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +49,9 @@ class RouteMetadata:
     deprecated: bool = False
     render: RenderMode | None = None
     static_paths: Callable[..., object] | None = None
+    version: str | None = None
+    include_in_schema: bool | None = None
+    responses: tuple[ResponseSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +60,9 @@ class ControllerMetadata:
 
     prefix: str = ""
     tags: tuple[str, ...] = ()
+    version: str | None = None
+    include_in_schema: bool | None = None
+    responses: tuple[ResponseSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,3 +113,6 @@ class RouteDefinition:
     source_file: str | None = None
     render_mode: RenderMode | None = None
     static_paths: Callable[..., object] | None = None
+    version: str | None = None
+    include_in_schema: bool = True
+    responses: tuple[ResponseSpec, ...] = ()

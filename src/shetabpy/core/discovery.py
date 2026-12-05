@@ -43,6 +43,7 @@ _SHETAB_DECORATOR_NAMES: frozenset[str] = frozenset(
         "route",
         "Controller",
         "Router",
+        "Version",
         "Service",
         "Provider",
     }

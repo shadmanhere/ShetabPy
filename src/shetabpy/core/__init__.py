@@ -56,8 +56,10 @@ from shetabpy.core.metadata import (
     HTTPMethod,
     ParamSpec,
     RenderMode,
+    ResponseSpec,
     RouteDefinition,
     RouteMetadata,
+    VersionMetadata,
 )
 
 __all__ = [
@@ -83,10 +85,12 @@ __all__ = [
     "Receive",
     "RenderMode",
     "RequestContext",
+    "ResponseSpec",
     "RouteDefinition",
     "RouteMetadata",
     "Scope",
     "Send",
+    "VersionMetadata",
     "build_application_components",
     "build_compiled_artifacts",
     "build_di_graph",

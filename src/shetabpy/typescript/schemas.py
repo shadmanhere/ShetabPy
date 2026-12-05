@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import inspect
 import json
+from http import HTTPStatus
 from types import NoneType, UnionType
 from typing import Annotated, Union, cast, get_args, get_origin
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from shetabpy.core.metadata import HTML_RENDER_MODES, ParamSpec, RouteDefinition
 from shetabpy.exceptions import ErrorResponse
@@ -133,6 +134,8 @@ def generate_openapi_schema(
     needs_error_schema = False
 
     for route_def in routes:
+        if not route_def.include_in_schema:
+            continue
         parameters: list[dict[str, object]] = []
         for p_spec in route_def.path_params:
             parameters.append(_param_entry(p_spec, "path", components_schemas))
@@ -241,6 +244,49 @@ def generate_openapi_schema(
                     },
                 },
             }
+
+        for resp_spec in route_def.responses:
+            spec_key = str(resp_spec.status_code)
+            if resp_spec.description is not None:
+                spec_desc = resp_spec.description
+            else:
+                try:
+                    spec_desc = HTTPStatus(resp_spec.status_code).phrase
+                except ValueError:
+                    spec_desc = "Response"
+
+            if resp_spec.model is None or resp_spec.model is NoneType:
+                responses[spec_key] = {"description": spec_desc}
+            elif _is_html_return(resp_spec.model) or resp_spec.media_type == "text/html":
+                responses[spec_key] = {
+                    "description": spec_desc,
+                    "content": {
+                        "text/html": {"schema": {"type": "string"}},
+                    },
+                }
+            elif _is_response_type(resp_spec.model):
+                responses[spec_key] = {"description": spec_desc}
+            else:
+                unwrapped_model = _unwrap_annotated(resp_spec.model)
+                if isinstance(unwrapped_model, type) and issubclass(unwrapped_model, BaseModel):
+                    components_schemas[unwrapped_model.__name__] = _schema_for_annotation(
+                        unwrapped_model,
+                        components_schemas,
+                    )
+                    spec_schema: dict[str, object] = {
+                        "$ref": f"#/components/schemas/{unwrapped_model.__name__}",
+                    }
+                else:
+                    spec_schema = _schema_for_annotation(
+                        resp_spec.model,
+                        components_schemas,
+                    )
+                responses[spec_key] = {
+                    "description": spec_desc,
+                    "content": {
+                        resp_spec.media_type: {"schema": spec_schema},
+                    },
+                }
 
         operation["responses"] = responses
 

@@ -8,7 +8,7 @@ from shetabpy.http.headers import (
     parse_cookies,
 )
 from shetabpy.http.middleware import Middleware, build_middleware_chain
-from shetabpy.http.params import Cookie, Form, Header
+from shetabpy.http.params import Cookie, Form, Header, Query
 from shetabpy.http.request import Request
 from shetabpy.http.response import (
     HTMLResponse,
@@ -44,6 +44,7 @@ __all__ = [
     "Middleware",
     "MutableHeaders",
     "PlainTextResponse",
+    "Query",
     "RedirectResponse",
     "Request",
     "Response",

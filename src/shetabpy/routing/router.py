@@ -5,30 +5,52 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from shetabpy.core.metadata import RenderMode, RouteMetadata
+from shetabpy.core.metadata import RenderMode, ResponseSpec, RouteMetadata
 from shetabpy.exceptions import RouteValidationError
-from shetabpy.routing.decorators import RouteDecorator, get_route_metadata, route
+from shetabpy.routing.decorators import (
+    ResponsesInput,
+    RouteDecorator,
+    get_route_metadata,
+    merge_responses,
+    normalize_api_version,
+    normalize_responses,
+    route,
+)
 from shetabpy.routing.matching import join_paths
 
 
 @dataclass(frozen=True, slots=True)
 class RouterEntry:
-    """A handler bound to resolved prefix and tags inside a Router."""
+    """A handler bound to resolved prefix, tags, version, and schema options inside a Router."""
 
     prefix: str
     tags: tuple[str, ...]
     handler: Callable[..., object]
     metadata: RouteMetadata
+    version: str | None = None
+    include_in_schema: bool | None = None
+    responses: tuple[ResponseSpec, ...] = ()
 
 
 class Router:
     """Composable, instance-local route collection with zero global state."""
 
-    def __init__(self, prefix: str = "", *, tags: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        prefix: str = "",
+        *,
+        tags: Sequence[str] = (),
+        version: str | int | None = None,
+        include_in_schema: bool | None = None,
+        responses: ResponsesInput = None,
+    ) -> None:
         if prefix and not prefix.startswith("/"):
             raise RouteValidationError(f"Router prefix must start with '/': {prefix!r}")
         self.prefix: str = prefix
         self.tags: tuple[str, ...] = tuple(tags)
+        self.version: str | None = normalize_api_version(version)
+        self.include_in_schema: bool | None = include_in_schema
+        self.responses: tuple[ResponseSpec, ...] = normalize_responses(responses)
         self._handlers: list[Callable[..., object]] = []
         self._children: list[Router] = []
 
@@ -60,6 +82,9 @@ class Router:
         deprecated: bool = False,
         render: RenderMode | None = None,
         static_paths: Callable[..., object] | None = None,
+        version: str | int | None = None,
+        include_in_schema: bool | None = None,
+        responses: ResponsesInput = None,
     ) -> RouteDecorator:
         base_decorator = route(
             method,
@@ -72,6 +97,9 @@ class Router:
             deprecated=deprecated,
             render=render,
             static_paths=static_paths,
+            version=version,
+            include_in_schema=include_in_schema,
+            responses=responses,
         )
 
         def decorator[TFunc: Callable[..., object]](func: TFunc) -> TFunc:
@@ -93,6 +121,9 @@ class Router:
         deprecated: bool = False,
         render: RenderMode | None = None,
         static_paths: Callable[..., object] | None = None,
+        version: str | int | None = None,
+        include_in_schema: bool | None = None,
+        responses: ResponsesInput = None,
     ) -> RouteDecorator:
         """Register a GET route on this router."""
         return self._make_decorator(
@@ -106,6 +137,9 @@ class Router:
             deprecated=deprecated,
             render=render,
             static_paths=static_paths,
+            version=version,
+            include_in_schema=include_in_schema,
+            responses=responses,
         )
 
     def head(
@@ -119,6 +153,9 @@ class Router:
         description: str | None = None,
         deprecated: bool = False,
         render: RenderMode | None = None,
+        version: str | int | None = None,
+        include_in_schema: bool | None = None,
+        responses: ResponsesInput = None,
     ) -> RouteDecorator:
         """Register a HEAD route on this router."""
         return self._make_decorator(
@@ -131,6 +168,9 @@ class Router:
             description=description,
             deprecated=deprecated,
             render=render,
+            version=version,
+            include_in_schema=include_in_schema,
+            responses=responses,
         )
 
     def post(
@@ -144,6 +184,9 @@ class Router:
         description: str | None = None,
         deprecated: bool = False,
         render: RenderMode | None = None,
+        version: str | int | None = None,
+        include_in_schema: bool | None = None,
+        responses: ResponsesInput = None,
     ) -> RouteDecorator:
         """Register a POST route on this router."""
         return self._make_decorator(
@@ -156,6 +199,9 @@ class Router:
             description=description,
             deprecated=deprecated,
             render=render,
+            version=version,
+            include_in_schema=include_in_schema,
+            responses=responses,
         )
 
     def put(
@@ -169,6 +215,9 @@ class Router:
         description: str | None = None,
         deprecated: bool = False,
         render: RenderMode | None = None,
+        version: str | int | None = None,
+        include_in_schema: bool | None = None,
+        responses: ResponsesInput = None,
     ) -> RouteDecorator:
         """Register a PUT route on this router."""
         return self._make_decorator(
@@ -181,6 +230,9 @@ class Router:
             description=description,
             deprecated=deprecated,
             render=render,
+            version=version,
+            include_in_schema=include_in_schema,
+            responses=responses,
         )
 
     def patch(
@@ -194,6 +246,9 @@ class Router:
         description: str | None = None,
         deprecated: bool = False,
         render: RenderMode | None = None,
+        version: str | int | None = None,
+        include_in_schema: bool | None = None,
+        responses: ResponsesInput = None,
     ) -> RouteDecorator:
         """Register a PATCH route on this router."""
         return self._make_decorator(
@@ -206,6 +261,9 @@ class Router:
             description=description,
             deprecated=deprecated,
             render=render,
+            version=version,
+            include_in_schema=include_in_schema,
+            responses=responses,
         )
 
     def delete(
@@ -219,6 +277,9 @@ class Router:
         description: str | None = None,
         deprecated: bool = False,
         render: RenderMode | None = None,
+        version: str | int | None = None,
+        include_in_schema: bool | None = None,
+        responses: ResponsesInput = None,
     ) -> RouteDecorator:
         """Register a DELETE route on this router."""
         return self._make_decorator(
@@ -231,18 +292,31 @@ class Router:
             description=description,
             deprecated=deprecated,
             render=render,
+            version=version,
+            include_in_schema=include_in_schema,
+            responses=responses,
         )
 
     def iter_entries(
         self,
         parent_prefix: str = "",
         parent_tags: tuple[str, ...] = (),
+        parent_version: str | None = None,
+        parent_include_in_schema: bool | None = None,
+        parent_responses: tuple[ResponseSpec, ...] = (),
     ) -> tuple[RouterEntry, ...]:
-        """Yield all route entries under this router with merged prefixes and tags."""
+        """Yield all route entries under this router with merged prefixes, tags, and options."""
         combined_prefix = join_paths(parent_prefix, self.prefix or "/")
         if combined_prefix == "/":
             combined_prefix = ""
         combined_tags = (*parent_tags, *self.tags)
+        effective_version = self.version if self.version is not None else parent_version
+        effective_include = (
+            self.include_in_schema
+            if self.include_in_schema is not None
+            else parent_include_in_schema
+        )
+        combined_responses = merge_responses(parent_responses, self.responses)
 
         entries: list[RouterEntry] = []
         for handler in self._handlers:
@@ -253,10 +327,21 @@ class Router:
                         tags=combined_tags,
                         handler=handler,
                         metadata=meta,
+                        version=effective_version,
+                        include_in_schema=effective_include,
+                        responses=combined_responses,
                     )
                 )
         for child in self._children:
-            entries.extend(child.iter_entries(combined_prefix, combined_tags))
+            entries.extend(
+                child.iter_entries(
+                    combined_prefix,
+                    combined_tags,
+                    parent_version=effective_version,
+                    parent_include_in_schema=effective_include,
+                    parent_responses=combined_responses,
+                )
+            )
         return tuple(entries)
 
     def entry_handler(self, index: int) -> Callable[..., object]:
