@@ -59,6 +59,7 @@ class Router:
         description: str | None = None,
         deprecated: bool = False,
         render: RenderMode | None = None,
+        static_paths: Callable[..., object] | None = None,
     ) -> RouteDecorator:
         base_decorator = route(
             method,
@@ -70,6 +71,7 @@ class Router:
             description=description,
             deprecated=deprecated,
             render=render,
+            static_paths=static_paths,
         )
 
         def decorator[TFunc: Callable[..., object]](func: TFunc) -> TFunc:
@@ -90,6 +92,7 @@ class Router:
         description: str | None = None,
         deprecated: bool = False,
         render: RenderMode | None = None,
+        static_paths: Callable[..., object] | None = None,
     ) -> RouteDecorator:
         """Register a GET route on this router."""
         return self._make_decorator(
@@ -102,6 +105,7 @@ class Router:
             description=description,
             deprecated=deprecated,
             render=render,
+            static_paths=static_paths,
         )
 
     def head(

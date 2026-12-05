@@ -57,8 +57,10 @@ from shetabpy.http.security import (
 )
 from shetabpy.logging import configure_logging
 from shetabpy.rendering.html import render_html_error_page
+from shetabpy.rendering.react.bundler import extract_static_react_references
 from shetabpy.rendering.react.renderer import ReactRenderer
 from shetabpy.rendering.react.runtime import NodeSSRPool
+from shetabpy.rendering.react.ssg import DynamicSSGEngine
 from shetabpy.rendering.react.types import ReactConfig
 from shetabpy.rendering.registry import RenderRegistry
 from shetabpy.rendering.static import StaticMount
@@ -226,6 +228,7 @@ class Shetab:
             self._react_config is not None
             or self._render_registry.default_mode == "react"
             or any(r.render_mode == "react" for r in registry.routes)
+            or bool(extract_static_react_references(registry.routes))
         )
         if needs_react_engine and not self._render_registry.has("react"):
             react_cfg = self._react_config if self._react_config is not None else ReactConfig()
@@ -246,6 +249,17 @@ class Shetab:
                         immutable=True,
                     )
                 )
+        needs_ssg_engine = self._render_registry.default_mode == "ssg" or any(
+            r.render_mode == "ssg" for r in registry.routes
+        )
+        if needs_ssg_engine and not self._render_registry.has("ssg"):
+            self._render_registry.register(
+                "ssg",
+                DynamicSSGEngine(
+                    render_registry=self._render_registry,
+                    templates_config=self._templates_config,
+                ),
+            )
         compiled = compile_registry(
             registry,
             container=self.container,

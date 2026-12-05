@@ -116,15 +116,18 @@ def _cmd_build(args: argparse.Namespace) -> int:
         and bundle.app_settings.max_request_body_bytes is not None
         else config.max_request_body_bytes
     )
+    build_ssg = bool(getattr(args, "ssg", True))
     result = build_compiled_artifacts(
         bundle.registry,
         output_dir=output_dir,
         di_graph=bundle.di_graph,
         max_body_bytes=max_body,
         app_settings=bundle.app_settings,
+        build_ssg=build_ssg,
     )
+    ssg_suffix = f", {result.ssg_count} static page(s)" if result.ssg_count else ""
     print(
-        f"Built {result.route_count} route(s): "
+        f"Built {result.route_count} route(s){ssg_suffix}: "
         f"{result.compiled_app_path.as_posix()}, "
         f"{result.manifest_path.as_posix()}, "
         f"{result.types_path.as_posix()}, "
@@ -739,6 +742,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         default=None,
         help="Relative output directory for AOT build artifacts (default: .shetab).",
+    )
+    build_parser_cmd.add_argument(
+        "--ssg",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Pre-render static SSG routes into <output>/static during build.",
     )
     build_parser_cmd.set_defaults(func=_cmd_build)
 

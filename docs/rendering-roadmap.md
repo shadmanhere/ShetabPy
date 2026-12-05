@@ -133,19 +133,19 @@ src/shetabpy/
 
 ---
 
-### Phase 5 — Static Site Generation (SSG) & Unified AOT Pipeline
+### Phase 5 — Static Site Generation (SSG) & Unified AOT Pipeline *(Completed)*
 
 **Goal:** Build-time static HTML generation for static and dynamic routes served directly as static assets without invoking Python controllers at request time.
 
-- **SSG Declaration API (`src/shetabpy/routing/`, `src/shetabpy/core/metadata.py`):**
+- [x] **SSG Declaration API (`src/shetabpy/routing/`, `src/shetabpy/core/metadata.py`):**
   - Support `@GET("/pricing", render="ssg")` for static routes (Python HTML, Template, or React output).
   - Support dynamic routes via a typed `static_paths` provider (e.g., `@GET("/blog/{slug}", render="ssg", static_paths=get_blog_slugs)` supporting sync/async callables with optional DI injection).
-- **Build-Time Generation (`src/shetabpy/rendering/react/ssg.py`, `src/shetabpy/core/compiler.py`, `src/shetabpy/cli/main.py`):**
+- [x] **Build-Time Generation (`src/shetabpy/rendering/react/ssg.py`, `src/shetabpy/core/compiler.py`, `src/shetabpy/cli/main.py`):**
   - Extend `shetabpy build` (and `--ssg` / `--no-ssg` options):
     1. Run `Shetab` startup lifecycle (for DI/DB-backed `static_paths` and page loaders), render each static/dynamic route to `.shetab/static/<route>/index.html`, and run shutdown lifecycle cleanly.
     2. Record generated static routes in `.shetab/manifest.json` with a future-compatible metadata slot (e.g., `revalidate` / content hash) for later ISR support.
     3. Wire `.shetab/compiled_app.py` to dispatch SSG routes directly to the static file responder in O(1) — zero controller invocation at runtime, while preserving app-level middleware (CORS, security headers, logging).
-- **Tests:** Static SSG route generation, dynamic `/blog/{slug}` generation (including DI/DB data source), verification via mock/counter that Python controllers are **not** invoked during static HTTP requests, and `shetabpy build` + `shetabpy start` end-to-end verification.
+- [x] **Tests:** Static SSG route generation, dynamic `/blog/{slug}` generation (including DI/DB data source), verification via mock/counter that Python controllers are **not** invoked during static HTTP requests, and `shetabpy build` + `shetabpy start` end-to-end verification.
 
 ---
 

@@ -15,12 +15,14 @@ from shetabpy.rendering.html import (
 from shetabpy.rendering.react import (
     AssetEntry,
     AssetManifest,
+    DynamicSSGEngine,
     FrontendBuildResult,
     FrontendBundler,
     NodeSSRPool,
     React,
     ReactConfig,
     ReactRenderer,
+    SSGPageRecord,
     ViteBundler,
 )
 from shetabpy.rendering.registry import RenderRegistry
@@ -50,6 +52,7 @@ __all__ = [
     "VALID_RENDER_MODES",
     "AssetEntry",
     "AssetManifest",
+    "DynamicSSGEngine",
     "FrontendBuildResult",
     "FrontendBundler",
     "JinjaTemplateEngine",
@@ -63,6 +66,7 @@ __all__ = [
     "RenderRegistry",
     "RenderResult",
     "RenderingConfig",
+    "SSGPageRecord",
     "SafeHTML",
     "StaticFileResponder",
     "StaticMount",

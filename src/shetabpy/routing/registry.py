@@ -425,6 +425,17 @@ def build_route_definition(
 
     ordered_path_specs = tuple(path_specs_by_name[name] for name in path_param_names)
 
+    if metadata.render == "ssg":
+        if metadata.method != "GET":
+            raise RouteValidationError("render='ssg' is only supported on GET routes.")
+        if path_param_names and metadata.static_paths is None:
+            raise RouteValidationError(
+                f"Parameterized SSG route {normalized_path!r} ({handler.__qualname__}) "
+                "must specify `static_paths=`."
+            )
+    elif metadata.static_paths is not None:
+        raise RouteValidationError("static_paths can only be specified when render='ssg'.")
+
     return_annotation: object = hints.get("return", inspect.Signature.empty)
     unwrapped_return = _unwrap_annotated(return_annotation)
     if (
@@ -458,6 +469,17 @@ def build_route_definition(
         raise RouteValidationError(
             f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
             f"uses render='react' and must return React or Response, "
+            f"got {return_annotation!r}."
+        )
+    if (
+        metadata.render == "ssg"
+        and return_annotation is not inspect.Signature.empty
+        and unwrapped_return is not object
+        and not _is_render_return_type(return_annotation)
+    ):
+        raise RouteValidationError(
+            f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
+            f"uses render='ssg' and must return HTML, SafeHTML, Template, React, or Response, "
             f"got {return_annotation!r}."
         )
 
@@ -512,6 +534,7 @@ def build_route_definition(
         router_entry_index=router_entry_index,
         source_file=_relative_source_file(handler),
         render_mode=metadata.render,
+        static_paths=metadata.static_paths,
     )
 
 

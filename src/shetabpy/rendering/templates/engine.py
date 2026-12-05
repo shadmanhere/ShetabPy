@@ -146,7 +146,8 @@ class JinjaTemplateEngine:
         )
         loader: BaseLoader
         if use_compiled and self._config.compiled_dir is not None:
-            loader = jinja2.ModuleLoader(self._config.compiled_dir)
+            importlib.invalidate_caches()
+            loader = jinja2.ModuleLoader(str(Path(self._config.compiled_dir).resolve()))
             self._using_compiled: bool = True
         else:
             loader = jinja2.FileSystemLoader(list(self._config.directories))

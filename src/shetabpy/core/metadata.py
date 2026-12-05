@@ -30,6 +30,7 @@ class RouteMetadata:
     description: str | None = None
     deprecated: bool = False
     render: RenderMode | None = None
+    static_paths: Callable[..., object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,3 +88,4 @@ class RouteDefinition:
     router_entry_index: int | None = None
     source_file: str | None = None
     render_mode: RenderMode | None = None
+    static_paths: Callable[..., object] | None = None

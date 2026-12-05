@@ -42,7 +42,7 @@ def extract_static_template_references(
     """Extract literal `Template("...")` names referenced by route handlers."""
     refs: list[tuple[RouteDefinition, str]] = []
     for route_def in routes:
-        if route_def.render_mode != "template":
+        if route_def.render_mode not in ("template", "ssg"):
             continue
         try:
             source = textwrap.dedent(inspect.getsource(route_def.handler))

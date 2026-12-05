@@ -61,10 +61,17 @@ def route(
     description: str | None = None,
     deprecated: bool = False,
     render: RenderMode | None = None,
+    static_paths: Callable[..., object] | None = None,
 ) -> RouteDecorator:
     """Attach immutable RouteMetadata to a handler function without mutating global state."""
     validated_method = _validate_http_method(method)
     validated_render = _validate_render_mode(render)
+    if static_paths is not None and validated_render != "ssg":
+        raise RouteValidationError("static_paths can only be specified when render='ssg'.")
+    if static_paths is not None and validated_method != "GET":
+        raise RouteValidationError("static_paths is only supported on GET routes.")
+    if validated_render == "ssg" and validated_method != "GET":
+        raise RouteValidationError("render='ssg' is only supported on GET routes.")
     if status_code < 100 or status_code > 599:
         raise RouteValidationError(
             f"Invalid HTTP status_code {status_code} for route {validated_method} {path!r}."
@@ -79,6 +86,7 @@ def route(
         description=description,
         deprecated=deprecated,
         render=validated_render,
+        static_paths=static_paths,
     )
 
     def decorator[TFunc: Callable[..., object]](func: TFunc) -> TFunc:
@@ -99,6 +107,7 @@ def GET(
     description: str | None = None,
     deprecated: bool = False,
     render: RenderMode | None = None,
+    static_paths: Callable[..., object] | None = None,
 ) -> RouteDecorator:
     """Declare an HTTP GET route."""
     return route(
@@ -111,6 +120,7 @@ def GET(
         description=description,
         deprecated=deprecated,
         render=render,
+        static_paths=static_paths,
     )
 
 

@@ -75,7 +75,7 @@ def extract_static_react_references(
     """Extract literal `React("Component", ...)` targets referenced in route handlers."""
     refs: list[tuple[RouteDefinition, str]] = []
     for route_def in routes:
-        if route_def.render_mode != "react":
+        if route_def.render_mode not in ("react", "ssg"):
             continue
         try:
             source = textwrap.dedent(inspect.getsource(route_def.handler))

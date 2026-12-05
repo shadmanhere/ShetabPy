@@ -50,12 +50,15 @@ from shetabpy.rendering.html import SafeHTML, dispatch_python_html_result
 from shetabpy.rendering.react.bundler import (
     FrontendBundler,
     ViteBundler,
+    extract_static_react_references,
     validate_react_references,
 )
+from shetabpy.rendering.react.ssg import SSGPageRecord, generate_static_pages
 from shetabpy.rendering.react.types import ReactConfig
 from shetabpy.rendering.registry import RenderRegistry
 from shetabpy.rendering.static import StaticFileResponder, StaticMount
 from shetabpy.rendering.templates.compiler import (
+    extract_static_template_references,
     precompile_templates,
     validate_template_references,
 )
@@ -916,6 +919,7 @@ class BuildArtifactResult:
     types_path: Path
     openapi_path: Path
     route_count: int
+    ssg_count: int = 0
 
 
 def _can_inline_route_di(route_def: RouteDefinition, di_graph: DependencyGraph | None) -> bool:
@@ -1055,6 +1059,7 @@ def render_compiled_app_source(
     templates_config: TemplateConfig | None = None,
     compiled_templates_dir: str | None = None,
     react_config: ReactConfig | None = None,
+    ssg_pages: Sequence[SSGPageRecord] = (),
 ) -> str:
     """Generate deterministic Python source code for pre-wired AOT request dispatch."""
     routes = registry.freeze()
@@ -1063,31 +1068,47 @@ def render_compiled_app_source(
         if app_settings is not None and app_settings.rendering is not None
         else None
     )
-    effective_modes: list[RenderMode | None] = []
-    for route_def in routes:
-        eff_mode = (
-            route_def.render_mode if route_def.render_mode is not None else default_render_mode
-        )
-        if eff_mode == "ssg":
+    effective_modes: list[RenderMode | None] = [
+        route_def.render_mode if route_def.render_mode is not None else default_render_mode
+        for route_def in routes
+    ]
+
+    pre_rendered_ssg_routes: set[str] = {rec.source_route for rec in ssg_pages}
+    has_dynamic_ssg_routes = any(
+        effective_modes[idx] == "ssg" and route_def.normalized_path not in pre_rendered_ssg_routes
+        for idx, route_def in enumerate(routes)
+    )
+    has_pre_rendered_ssg = bool(ssg_pages)
+    for rec in ssg_pages:
+        if Path(rec.file_path).is_absolute():
             raise ConfigurationError(
-                f"AOT compilation for route {route_def.method} {route_def.normalized_path!r} "
-                f"with render={eff_mode!r} is not supported yet."
+                f"SSG page path {rec.file_path!r} must be a project-relative path."
             )
-        effective_modes.append(eff_mode)
+
+    active_runtime_routes = [
+        route_def
+        for idx, route_def in enumerate(routes)
+        if not (
+            effective_modes[idx] == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes
+        )
+    ]
 
     has_di_providers = di_graph is not None and any(
         spec.kind != "instance" for spec in di_graph.providers.values()
     )
-    has_di_routes = any(r.di_params or r.controller_di_params for r in routes)
+    has_di_routes = any(r.di_params or r.controller_di_params for r in active_runtime_routes)
     has_di = has_di_providers or has_di_routes
     has_cors = app_settings is not None and app_settings.cors is not None
     has_sec_headers = app_settings is not None and app_settings.security_headers is not None
     has_middlewares = app_settings is not None and bool(app_settings.middlewares)
 
     has_react_routes = any(mode == "react" for mode in effective_modes)
+    has_runtime_react = has_react_routes or (
+        has_dynamic_ssg_routes and bool(extract_static_react_references(routes))
+    )
     resolved_react: ReactConfig | None = None
     if (
-        has_react_routes
+        has_runtime_react
         or react_config is not None
         or (app_settings is not None and app_settings.react is not None)
     ):
@@ -1132,9 +1153,12 @@ def render_compiled_app_source(
 
     has_rendering_config = default_render_mode is not None
     has_template_routes = any(mode == "template" for mode in effective_modes)
+    has_runtime_templates = has_template_routes or (
+        has_dynamic_ssg_routes and bool(extract_static_template_references(routes))
+    )
     resolved_templates: TemplateConfig | None = None
     if (
-        has_template_routes
+        has_runtime_templates
         or templates_config is not None
         or (app_settings is not None and app_settings.templates is not None)
     ):
@@ -1164,7 +1188,7 @@ def render_compiled_app_source(
         and not _is_safe_html_type(r.return_annotation)
         for idx, r in enumerate(routes)
     )
-    has_render_mode_ctx = any(
+    has_render_mode_ctx = has_pre_rendered_ssg or any(
         (mode in HTML_RENDER_MODES) or (mode == "json" and default_render_mode in HTML_RENDER_MODES)
         for mode in effective_modes
     )
@@ -1215,11 +1239,14 @@ def render_compiled_app_source(
         lines.append("from shetabpy.rendering.types import RenderingConfig")
     if has_static_mounts:
         lines.append("from shetabpy.rendering.static import StaticFileResponder, StaticMount")
+    if has_pre_rendered_ssg:
+        lines.append("from pathlib import Path")
+        lines.append("from shetabpy.rendering.static import serve_static_file")
     if resolved_templates is not None:
         lines.append(
             "from shetabpy.rendering.templates.engine import JinjaTemplateEngine, TemplateConfig"
         )
-    if resolved_react is not None:
+    if resolved_react is not None and has_runtime_react:
         lines.extend(
             [
                 "from shetabpy.rendering.react.renderer import ReactRenderer",
@@ -1227,6 +1254,9 @@ def render_compiled_app_source(
                 "from shetabpy.rendering.react.types import ReactConfig",
             ]
         )
+    if has_dynamic_ssg_routes:
+        lines.append("from shetabpy.rendering.react.ssg import DynamicSSGEngine")
+        lines.append("from shetabpy.rendering.registry import RenderRegistry")
     if has_middlewares:
         lines.append("from shetabpy.http.middleware import Middleware")
     if has_cors or has_sec_headers:
@@ -1275,7 +1305,7 @@ def render_compiled_app_source(
                 else:
                     di_lines.append(f"    graph.add_provider({sym})")
         required_exprs: list[str] = []
-        for route_def in routes:
+        for route_def in active_runtime_routes:
             for p in (*route_def.di_params, *route_def.controller_di_params):
                 required_exprs.append(_render_type_expr(p.annotation, imports))
         if required_exprs:
@@ -1289,9 +1319,12 @@ def render_compiled_app_source(
 
     for idx, route_def in enumerate(routes):
         effective_mode = effective_modes[idx]
+        if effective_mode == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes:
+            continue
         is_python_html_route = effective_mode == "python"
         is_template_route = effective_mode == "template"
         is_react_route = effective_mode == "react"
+        is_dynamic_ssg_route = effective_mode == "ssg"
         is_html_mode_route = effective_mode in HTML_RENDER_MODES
         route_sets_render_ctx = (effective_mode in HTML_RENDER_MODES) or (
             effective_mode == "json" and default_render_mode in HTML_RENDER_MODES
@@ -1606,6 +1639,12 @@ def render_compiled_app_source(
                     f"_result, scope=scope, receive=receive, send=send, "
                     f"status_code={route_def.status_code})"
                 )
+            elif is_dynamic_ssg_route:
+                handler_lines.append(
+                    f"{indent}await _DYNAMIC_SSG_ENGINE.render("
+                    f"_result, scope=scope, receive=receive, send=send, "
+                    f"status_code={route_def.status_code})"
+                )
             elif returns_response or resp_adapter_name is None:
                 handler_lines.append(
                     f"{indent}await cast('Response', _result)(scope, receive, send)"
@@ -1680,6 +1719,15 @@ def render_compiled_app_source(
                         "",
                     ]
                 )
+            elif is_dynamic_ssg_route:
+                handler_lines.extend(
+                    [
+                        f"{indent}await _DYNAMIC_SSG_ENGINE.render("
+                        f"_result, scope=scope, receive=receive, send=send, "
+                        f"status_code={route_def.status_code})",
+                        "",
+                    ]
+                )
             elif returns_response or resp_adapter_name is None:
                 handler_lines.extend(
                     [
@@ -1703,6 +1751,38 @@ def render_compiled_app_source(
             f"{'    ' if has_di else ''}matcher.add("
             f"{route_def.method!r}, {route_def.normalized_path!r}, {fn_name})"
         )
+
+    if ssg_pages:
+        ssg_fn_indent = "    " if has_di else ""
+        ssg_body_indent = "        " if has_di else "    "
+        adapter_lines.append("_SSG_STATIC_FILES: tuple[Path, ...] = (")
+        for rec in ssg_pages:
+            adapter_lines.append(f"    Path({Path(rec.file_path).as_posix()!r}),")
+        adapter_lines.append(")")
+        for ssg_idx, rec in enumerate(ssg_pages):
+            ssg_fn = f"_ssg_route_{ssg_idx}"
+            handler_lines.extend(
+                [
+                    f"{ssg_fn_indent}async def {ssg_fn}(",
+                    f"{ssg_body_indent}scope: HTTPScope,",
+                    f"{ssg_body_indent}receive: Receive,",
+                    f"{ssg_body_indent}send: Send,",
+                    f"{ssg_body_indent}path_params: dict[str, str],",
+                    f"{ssg_fn_indent}) -> None:",
+                    f"{ssg_body_indent}del receive, path_params",
+                    f"{ssg_body_indent}set_active_render_mode('ssg')",
+                    f"{ssg_body_indent}await serve_static_file(",
+                    f"{ssg_body_indent}    _SSG_STATIC_FILES[{ssg_idx}],",
+                    f"{ssg_body_indent}    scope,",
+                    f"{ssg_body_indent}    send,",
+                    f"{ssg_body_indent}    cache_control='public, max-age=3600',",
+                    f"{ssg_body_indent})",
+                    "",
+                ]
+            )
+            matcher_lines.append(
+                f"{'    ' if has_di else ''}matcher.add('GET', {rec.url_path!r}, {ssg_fn})"
+            )
 
     app_option_lines: list[str] = []
     shetab_ctor_extra_args: list[str] = []
@@ -1801,7 +1881,7 @@ def render_compiled_app_source(
             ]
         )
         shetab_ctor_extra_args.append("templates=_DEFAULT_TEMPLATES")
-    if resolved_react is not None:
+    if resolved_react is not None and has_runtime_react:
         app_option_lines.extend(
             [
                 "_DEFAULT_REACT = ReactConfig(",
@@ -1820,6 +1900,15 @@ def render_compiled_app_source(
             ]
         )
         shetab_ctor_extra_args.append("react=_DEFAULT_REACT")
+    if has_dynamic_ssg_routes:
+        app_option_lines.append("_SSG_RENDER_REGISTRY = RenderRegistry()")
+        if resolved_templates is not None:
+            app_option_lines.append("_SSG_RENDER_REGISTRY.register('template', _TEMPLATE_ENGINE)")
+        if resolved_react is not None and has_runtime_react:
+            app_option_lines.append("_SSG_RENDER_REGISTRY.register('react', _REACT_RENDERER)")
+        app_option_lines.append(
+            "_DYNAMIC_SSG_ENGINE = DynamicSSGEngine(render_registry=_SSG_RENDER_REGISTRY)"
+        )
 
     lines.extend(imports.render_imports())
     lines.append("")
@@ -1892,7 +1981,7 @@ def render_compiled_app_source(
                         "    compiled_app.on_startup(_REACT_POOL.startup)",
                         "    compiled_app.on_shutdown(_REACT_POOL.shutdown)",
                     ]
-                    if resolved_react is not None
+                    if resolved_react is not None and has_runtime_react
                     else []
                 ),
                 "    return compiled_app",
@@ -1972,7 +2061,7 @@ def render_compiled_app_source(
                         "    compiled_app.on_startup(_REACT_POOL.startup)",
                         "    compiled_app.on_shutdown(_REACT_POOL.shutdown)",
                     ]
-                    if resolved_react is not None
+                    if resolved_react is not None and has_runtime_react
                     else []
                 ),
                 "    return compiled_app",
@@ -2028,6 +2117,7 @@ def render_manifest_json(
     di_graph: DependencyGraph | None = None,
     templates: Sequence[str] = (),
     react_pages: Sequence[str] = (),
+    ssg_pages: Sequence[SSGPageRecord] = (),
 ) -> str:
     """Render deterministic static route and DI manifest JSON using relative paths only."""
     routes = registry.freeze()
@@ -2072,6 +2162,17 @@ def render_manifest_json(
         payload["templates"] = list(templates)
     if react_pages:
         payload["react_pages"] = list(react_pages)
+    if ssg_pages:
+        payload["ssg_pages"] = [
+            {
+                "url_path": rec.url_path,
+                "file_path": rec.file_path,
+                "source_route": rec.source_route,
+                "sha256": rec.sha256,
+                "revalidate": rec.revalidate,
+            }
+            for rec in ssg_pages
+        ]
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -2087,6 +2188,7 @@ def build_compiled_artifacts(
     react_config: ReactConfig | None = None,
     build_frontend: bool = True,
     frontend_bundler: FrontendBundler | None = None,
+    build_ssg: bool = True,
 ) -> BuildArtifactResult:
     """Write compiled_app.py, manifest.json, types.ts, and openapi.json into *output_dir*."""
     routes = registry.freeze()
@@ -2105,6 +2207,7 @@ def build_compiled_artifacts(
         any((r.render_mode or default_mode) == "template" for r in routes)
         or templates_config is not None
         or (app_settings is not None and app_settings.templates is not None)
+        or bool(extract_static_template_references(routes))
     )
     resolved_tpl: TemplateConfig | None = None
     discovered_templates: tuple[str, ...] = ()
@@ -2126,6 +2229,7 @@ def build_compiled_artifacts(
         any((r.render_mode or default_mode) == "react" for r in routes)
         or react_config is not None
         or (app_settings is not None and app_settings.react is not None)
+        or bool(extract_static_react_references(routes))
     )
     resolved_react: ReactConfig | None = None
     discovered_react_pages: tuple[str, ...] = ()
@@ -2159,9 +2263,21 @@ def build_compiled_artifacts(
         )
         pages_map = validate_react_references(routes, resolved_react)
         discovered_react_pages = tuple(sorted(pages_map.keys()))
-        if build_frontend:
+        if build_frontend and pages_map:
             bundler = frontend_bundler if frontend_bundler is not None else ViteBundler()
             bundler.build(resolved_react, output_dir=output_dir, pages=pages_map)
+
+    ssg_records: tuple[SSGPageRecord, ...] = ()
+    if build_ssg and any((r.render_mode or default_mode) == "ssg" for r in routes):
+        ssg_records = generate_static_pages(
+            routes,
+            output_dir=output_dir,
+            di_graph=di_graph,
+            templates_config=resolved_tpl,
+            compiled_templates_dir=compiled_tpl_dir_str,
+            react_config=resolved_react,
+            default_mode=default_mode,
+        )
 
     compiled_source = render_compiled_app_source(
         registry,
@@ -2171,12 +2287,14 @@ def build_compiled_artifacts(
         templates_config=resolved_tpl,
         compiled_templates_dir=compiled_tpl_dir_str,
         react_config=resolved_react,
+        ssg_pages=ssg_records,
     )
     manifest_source = render_manifest_json(
         registry,
         di_graph=di_graph,
         templates=discovered_templates,
         react_pages=discovered_react_pages,
+        ssg_pages=ssg_records,
     )
     types_source = render_typescript_definitions(registry)
     openapi_source = render_openapi_json(registry)
@@ -2192,4 +2310,5 @@ def build_compiled_artifacts(
         types_path=types_path,
         openapi_path=openapi_path,
         route_count=len(routes),
+        ssg_count=len(ssg_records),
     )
