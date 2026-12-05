@@ -545,6 +545,11 @@ uv run shetabpy start
 ```
 
 Generate individual layer files with `shetabpy g controller|service|repository|model <name>`.
+
+## Sample Module
+
+This project includes a sample `items` feature module under `src/{pkg_name}/items/`
+(`model.py`, `repository.py`, `service.py`, `controller.py`) exposing `/items` CRUD endpoints.
 """,
         encoding="utf-8",
     )
@@ -567,6 +572,7 @@ app = Shetab(scan=["{pkg_name}"])
 """,
         encoding="utf-8",
     )
+    generate_module("items", cwd=project_dir, package_arg=pkg_name)
 
     print(f"Created ShetabPy project at {project_dir.as_posix()}")
     return 0

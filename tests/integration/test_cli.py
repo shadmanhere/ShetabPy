@@ -284,6 +284,8 @@ def test_cli_dev_start_and_new_commands(
     assert (proj_dir / "pyproject.toml").is_file()
     assert (proj_dir / ".env.example").is_file()
     assert (proj_dir / "src" / "demo_api" / "routes.py").is_file()
+    for filename in ("__init__.py", "model.py", "repository.py", "service.py", "controller.py"):
+        assert (proj_dir / "src" / "demo_api" / "items" / filename).is_file()
     for file_path in proj_dir.rglob("*"):
         if file_path.is_file():
             content = file_path.read_text(encoding="utf-8")
@@ -303,8 +305,10 @@ def test_cli_dev_start_and_new_commands(
     # 3. Build demo-api then verify `shetabpy start` and `shetabpy dev` invocations.
     monkeypatch.chdir(proj_dir)
     monkeypatch.setattr(sys, "path", [str(proj_dir / "src"), *sys.path])
-    sys.modules.pop("demo_api", None)
-    sys.modules.pop("demo_api.routes", None)
+    for mod_name in [
+        name for name in sys.modules if name == "demo_api" or name.startswith("demo_api.")
+    ]:
+        sys.modules.pop(mod_name, None)
 
     assert main(["build", "--scan", "demo_api"]) == 0
     assert main(["start", "--mode", "ephemeral"]) == 0
@@ -488,6 +492,14 @@ async def test_cli_generate_module_and_individual_files_end_to_end(
             missing = await client.get("/products/1")
             assert missing.status_code == 404
 
+            items_empty = await client.get("/items")
+            assert items_empty.status_code == 200
+            assert items_empty.json() == []
+
+            item_created = await client.post("/items", json={"name": "Book"})
+            assert item_created.status_code == 201
+            assert item_created.json() == {"id": 1, "name": "Book"}
+
         # 2. Incremental individual generation (model -> repository -> service -> controller).
         assert main(["generate", "model", "orders"]) == 0
         assert main(["generate", "repository", "orders"]) == 0
@@ -520,6 +532,7 @@ async def test_cli_generate_module_and_individual_files_end_to_end(
         assert main(["routes", "--json"]) == 0
         routes_json = json.loads(capsys.readouterr().out)
         paths = {entry["path"] for entry in routes_json}
+        assert "/items" in paths
         assert "/products" in paths
         assert "/orders" in paths
         assert "/health-check" in paths
