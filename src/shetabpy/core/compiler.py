@@ -29,6 +29,7 @@ from shetabpy.core.discovery import (
     AppBuildSettings,
     DiscoveryResult,
     discover_from_modules,
+    load_pyproject_react_config,
     load_pyproject_templates_config,
 )
 from shetabpy.core.metadata import (
@@ -46,6 +47,12 @@ from shetabpy.http.headers import Headers, parse_cookies
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
 from shetabpy.rendering.html import SafeHTML, dispatch_python_html_result
+from shetabpy.rendering.react.bundler import (
+    FrontendBundler,
+    ViteBundler,
+    validate_react_references,
+)
+from shetabpy.rendering.react.types import ReactConfig
 from shetabpy.rendering.registry import RenderRegistry
 from shetabpy.rendering.static import StaticFileResponder, StaticMount
 from shetabpy.rendering.templates.compiler import (
@@ -1047,6 +1054,7 @@ def render_compiled_app_source(
     app_settings: AppBuildSettings | None = None,
     templates_config: TemplateConfig | None = None,
     compiled_templates_dir: str | None = None,
+    react_config: ReactConfig | None = None,
 ) -> str:
     """Generate deterministic Python source code for pre-wired AOT request dispatch."""
     routes = registry.freeze()
@@ -1060,7 +1068,7 @@ def render_compiled_app_source(
         eff_mode = (
             route_def.render_mode if route_def.render_mode is not None else default_render_mode
         )
-        if eff_mode in ("react", "ssg"):
+        if eff_mode == "ssg":
             raise ConfigurationError(
                 f"AOT compilation for route {route_def.method} {route_def.normalized_path!r} "
                 f"with render={eff_mode!r} is not supported yet."
@@ -1075,14 +1083,53 @@ def render_compiled_app_source(
     has_cors = app_settings is not None and app_settings.cors is not None
     has_sec_headers = app_settings is not None and app_settings.security_headers is not None
     has_middlewares = app_settings is not None and bool(app_settings.middlewares)
-    has_static_mounts = app_settings is not None and bool(app_settings.static_mounts)
-    if has_static_mounts and app_settings is not None:
-        for mount in app_settings.static_mounts:
-            if Path(mount.directory).is_absolute():
+
+    has_react_routes = any(mode == "react" for mode in effective_modes)
+    resolved_react: ReactConfig | None = None
+    if (
+        has_react_routes
+        or react_config is not None
+        or (app_settings is not None and app_settings.react is not None)
+    ):
+        resolved_react = (
+            react_config
+            or (app_settings.react if app_settings is not None else None)
+            or load_pyproject_react_config()
+            or ReactConfig()
+        )
+        for field_label, path_val in (
+            ("frontend_dir", resolved_react.frontend_dir),
+            ("pages_dir", resolved_react.pages_dir),
+            ("assets_dir", resolved_react.assets_dir),
+            ("ssr_dir", resolved_react.ssr_dir),
+        ):
+            if Path(path_val).is_absolute():
                 raise ConfigurationError(
-                    f"StaticMount directory {mount.directory!r} must be a project-relative path "
+                    f"ReactConfig.{field_label} ({path_val!r}) must be a project-relative path "
                     "for portable AOT builds."
                 )
+
+    combined_static_mounts: list[StaticMount] = (
+        list(app_settings.static_mounts) if app_settings is not None else []
+    )
+    if resolved_react is not None and not any(
+        m.url_prefix == resolved_react.assets_url_prefix for m in combined_static_mounts
+    ):
+        combined_static_mounts.append(
+            StaticMount(
+                url_prefix=resolved_react.assets_url_prefix,
+                directory=Path(resolved_react.assets_dir).as_posix(),
+                immutable=True,
+            )
+        )
+    has_static_mounts = bool(combined_static_mounts)
+    for mount in combined_static_mounts:
+        if Path(mount.directory).is_absolute():
+            raise ConfigurationError(
+                f"StaticMount directory {mount.directory!r} must be a project-relative path "
+                "for portable AOT builds."
+            )
+
     has_rendering_config = default_render_mode is not None
     has_template_routes = any(mode == "template" for mode in effective_modes)
     resolved_templates: TemplateConfig | None = None
@@ -1172,6 +1219,14 @@ def render_compiled_app_source(
         lines.append(
             "from shetabpy.rendering.templates.engine import JinjaTemplateEngine, TemplateConfig"
         )
+    if resolved_react is not None:
+        lines.extend(
+            [
+                "from shetabpy.rendering.react.renderer import ReactRenderer",
+                "from shetabpy.rendering.react.runtime import NodeSSRPool",
+                "from shetabpy.rendering.react.types import ReactConfig",
+            ]
+        )
     if has_middlewares:
         lines.append("from shetabpy.http.middleware import Middleware")
     if has_cors or has_sec_headers:
@@ -1236,6 +1291,7 @@ def render_compiled_app_source(
         effective_mode = effective_modes[idx]
         is_python_html_route = effective_mode == "python"
         is_template_route = effective_mode == "template"
+        is_react_route = effective_mode == "react"
         is_html_mode_route = effective_mode in HTML_RENDER_MODES
         route_sets_render_ctx = (effective_mode in HTML_RENDER_MODES) or (
             effective_mode == "json" and default_render_mode in HTML_RENDER_MODES
@@ -1544,6 +1600,12 @@ def render_compiled_app_source(
                     f"_result, scope=scope, receive=receive, send=send, "
                     f"status_code={route_def.status_code})"
                 )
+            elif is_react_route:
+                handler_lines.append(
+                    f"{indent}await _REACT_RENDERER.render("
+                    f"_result, scope=scope, receive=receive, send=send, "
+                    f"status_code={route_def.status_code})"
+                )
             elif returns_response or resp_adapter_name is None:
                 handler_lines.append(
                     f"{indent}await cast('Response', _result)(scope, receive, send)"
@@ -1604,6 +1666,15 @@ def render_compiled_app_source(
                 handler_lines.extend(
                     [
                         f"{indent}await _TEMPLATE_ENGINE.render("
+                        f"_result, scope=scope, receive=receive, send=send, "
+                        f"status_code={route_def.status_code})",
+                        "",
+                    ]
+                )
+            elif is_react_route:
+                handler_lines.extend(
+                    [
+                        f"{indent}await _REACT_RENDERER.render("
                         f"_result, scope=scope, receive=receive, send=send, "
                         f"status_code={route_def.status_code})",
                         "",
@@ -1688,9 +1759,9 @@ def render_compiled_app_source(
             f"_DEFAULT_RENDERING = RenderingConfig(default_mode={default_render_mode!r})"
         )
         shetab_ctor_extra_args.append("rendering=_DEFAULT_RENDERING")
-    if has_static_mounts and app_settings is not None:
+    if has_static_mounts:
         app_option_lines.append("_DEFAULT_STATIC_MOUNTS: tuple[StaticMount, ...] = (")
-        for mount in app_settings.static_mounts:
+        for mount in combined_static_mounts:
             rel_dir = Path(mount.directory).as_posix()
             app_option_lines.extend(
                 [
@@ -1730,6 +1801,25 @@ def render_compiled_app_source(
             ]
         )
         shetab_ctor_extra_args.append("templates=_DEFAULT_TEMPLATES")
+    if resolved_react is not None:
+        app_option_lines.extend(
+            [
+                "_DEFAULT_REACT = ReactConfig(",
+                f"    frontend_dir={Path(resolved_react.frontend_dir).as_posix()!r},",
+                f"    pages_dir={Path(resolved_react.pages_dir).as_posix()!r},",
+                f"    assets_url_prefix={resolved_react.assets_url_prefix!r},",
+                f"    assets_dir={Path(resolved_react.assets_dir).as_posix()!r},",
+                f"    ssr_dir={Path(resolved_react.ssr_dir).as_posix()!r},",
+                f"    ssr_workers={resolved_react.ssr_workers!r},",
+                f"    ssr_timeout_seconds={resolved_react.ssr_timeout_seconds!r},",
+                f"    node_executable={resolved_react.node_executable!r},",
+                f"    title={resolved_react.title!r},",
+                ")",
+                "_REACT_POOL = NodeSSRPool(_DEFAULT_REACT)",
+                "_REACT_RENDERER = ReactRenderer(_DEFAULT_REACT, pool=_REACT_POOL)",
+            ]
+        )
+        shetab_ctor_extra_args.append("react=_DEFAULT_REACT")
 
     lines.extend(imports.render_imports())
     lines.append("")
@@ -1792,11 +1882,20 @@ def render_compiled_app_source(
                 "",
                 "def create_compiled_app(config: ShetabConfig | None = None) -> Shetab:",
                 '    """Instantiate a Shetab application backed by precompiled AOT handlers."""',
-                "    return Shetab(",
+                "    compiled_app = Shetab(",
                 "        config=config,",
                 "        http_handler=_compiled_http_handler,",
                 *extra_kwargs_multiline,
                 "    )",
+                *(
+                    [
+                        "    compiled_app.on_startup(_REACT_POOL.startup)",
+                        "    compiled_app.on_shutdown(_REACT_POOL.shutdown)",
+                    ]
+                    if resolved_react is not None
+                    else []
+                ),
+                "    return compiled_app",
                 "",
                 "",
                 "app = create_compiled_app()",
@@ -1862,12 +1961,21 @@ def render_compiled_app_source(
                 ),
                 "        raise HTTPException(404, 'Not Found', error_code='not_found')",
                 "",
-                "    return Shetab(",
+                "    compiled_app = Shetab(",
                 "        config=resolved_config,",
                 "        http_handler=_compiled_http_handler,",
                 "        container=container,",
                 *extra_kwargs_multiline,
                 "    )",
+                *(
+                    [
+                        "    compiled_app.on_startup(_REACT_POOL.startup)",
+                        "    compiled_app.on_shutdown(_REACT_POOL.shutdown)",
+                    ]
+                    if resolved_react is not None
+                    else []
+                ),
+                "    return compiled_app",
                 "",
                 "",
                 "app = create_compiled_app()",
@@ -1919,6 +2027,7 @@ def render_manifest_json(
     *,
     di_graph: DependencyGraph | None = None,
     templates: Sequence[str] = (),
+    react_pages: Sequence[str] = (),
 ) -> str:
     """Render deterministic static route and DI manifest JSON using relative paths only."""
     routes = registry.freeze()
@@ -1961,6 +2070,8 @@ def render_manifest_json(
     }
     if templates:
         payload["templates"] = list(templates)
+    if react_pages:
+        payload["react_pages"] = list(react_pages)
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -1973,6 +2084,9 @@ def build_compiled_artifacts(
     app_settings: AppBuildSettings | None = None,
     templates_config: TemplateConfig | None = None,
     compile_templates_aot: bool = True,
+    react_config: ReactConfig | None = None,
+    build_frontend: bool = True,
+    frontend_bundler: FrontendBundler | None = None,
 ) -> BuildArtifactResult:
     """Write compiled_app.py, manifest.json, types.ts, and openapi.json into *output_dir*."""
     routes = registry.freeze()
@@ -2008,6 +2122,47 @@ def build_compiled_artifacts(
             discovered_templates = precompile_templates(resolved_tpl, compiled_tpl_path)
             compiled_tpl_dir_str = compiled_tpl_path.as_posix()
 
+    has_react = (
+        any((r.render_mode or default_mode) == "react" for r in routes)
+        or react_config is not None
+        or (app_settings is not None and app_settings.react is not None)
+    )
+    resolved_react: ReactConfig | None = None
+    discovered_react_pages: tuple[str, ...] = ()
+    if has_react:
+        base_react = (
+            react_config
+            or (app_settings.react if app_settings is not None else None)
+            or load_pyproject_react_config()
+            or ReactConfig()
+        )
+        assets_dir_str = (
+            (output_dir / "assets").as_posix()
+            if base_react.assets_dir == ".shetab/assets"
+            else base_react.assets_dir
+        )
+        ssr_dir_str = (
+            (output_dir / "ssr").as_posix()
+            if base_react.ssr_dir == ".shetab/ssr"
+            else base_react.ssr_dir
+        )
+        resolved_react = ReactConfig(
+            frontend_dir=base_react.frontend_dir,
+            pages_dir=base_react.pages_dir,
+            assets_url_prefix=base_react.assets_url_prefix,
+            assets_dir=assets_dir_str,
+            ssr_dir=ssr_dir_str,
+            ssr_workers=base_react.ssr_workers,
+            ssr_timeout_seconds=base_react.ssr_timeout_seconds,
+            node_executable=base_react.node_executable,
+            title=base_react.title,
+        )
+        pages_map = validate_react_references(routes, resolved_react)
+        discovered_react_pages = tuple(sorted(pages_map.keys()))
+        if build_frontend:
+            bundler = frontend_bundler if frontend_bundler is not None else ViteBundler()
+            bundler.build(resolved_react, output_dir=output_dir, pages=pages_map)
+
     compiled_source = render_compiled_app_source(
         registry,
         di_graph=di_graph,
@@ -2015,11 +2170,13 @@ def build_compiled_artifacts(
         app_settings=app_settings,
         templates_config=resolved_tpl,
         compiled_templates_dir=compiled_tpl_dir_str,
+        react_config=resolved_react,
     )
     manifest_source = render_manifest_json(
         registry,
         di_graph=di_graph,
         templates=discovered_templates,
+        react_pages=discovered_react_pages,
     )
     types_source = render_typescript_definitions(registry)
     openapi_source = render_openapi_json(registry)

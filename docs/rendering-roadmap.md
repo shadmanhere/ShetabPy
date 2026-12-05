@@ -108,28 +108,28 @@ src/shetabpy/
 
 ---
 
-### Phase 4 — React SSR, Hydration & Isolated Vite / Node Runtime
+### Phase 4 — React SSR, Hydration & Isolated Vite / Node Runtime *(Completed)*
 
 **Goal:** Production-grade React + TypeScript SSR with Vite bundling and client hydration, isolated behind an optional runtime adapter so Python-only apps never require Node.js or Vite.
 
-- **React Primitive & Config (`src/shetabpy/rendering/react/`):**
+- [x] **React Primitive & Config (`src/shetabpy/rendering/react/`):**
   - `React(component, props=None, *, title=None, meta=None, status_code=200, headers=None)` descriptor.
   - `ReactConfig` (`frontend_dir="frontend"`, `pages_dir="frontend/pages"`, `ssr_workers=1`, `ssr_timeout_seconds=5.0`, Vite config/mode options) wired into `Shetab` and `[tool.shetabpy.react]`.
-- **Component Discovery & Vite Asset Bundling (`bundler.py`, `manifest.py`):**
+- [x] **Component Discovery & Vite Asset Bundling (`bundler.py`, `manifest.py`):**
   - Discover page entries under `frontend/pages/*.tsx` and validate `React("Dashboard", ...)` component targets during `shetabpy check` / `shetabpy build`.
   - Define `FrontendBundler` protocol and `ViteBundler` adapter invoking `vite build` (emitting hashed client JS/CSS + `.vite/manifest.json` into `.shetab/assets/`) and `vite build --ssr` (emitting the SSR bundle into `.shetab/ssr/`), storing project-relative POSIX paths only.
   - Emit typed props contracts into `.shetab/types.ts` for Pydantic-typed React props.
-- **Persistent Node.js SSR Runtime (`runtime.py`):**
+- [x] **Persistent Node.js SSR Runtime (`runtime.py`):**
   - Spawn a long-lived Node.js worker pool on `Shetab` startup via `LifecycleManager.on_startup` and terminate cleanly on `LifecycleManager.on_shutdown` (integrating with `ShutdownController`).
   - Communicate over stdio newline-delimited JSON-RPC (request ID, component name, serialized props) with per-request timeout, automatic worker crash recovery/restart, and zero process-spawn-per-request overhead.
   - Support multi-worker Uvicorn (`--workers N`, where each Python worker manages its own Node worker) and lazy startup / clean teardown for `EphemeralAdapter`.
-- **Hydration & Security (`renderer.py`):**
+- [x] **Hydration & Security (`renderer.py`):**
   - Render full HTML shell referencing hashed Vite CSS/JS assets from the manifest.
   - Inject props via `<script type="application/json" id="__shetab_props__">` with strict `<`/`>`/`&`/`\u2028`/`\u2029` escaping (CSP-compatible, no inline executable script).
   - Provide minimal client hydration entry (`hydrateRoot`) + React Error Boundary support + clean Python-side HTML error page fallback when SSR fails or times out.
-- **CLI & Dev Workflow (`src/shetabpy/cli/watcher.py`, `src/shetabpy/cli/main.py`):**
+- [x] **CLI & Dev Workflow (`src/shetabpy/cli/watcher.py`, `src/shetabpy/cli/main.py`):**
   - Integrate Vite dev/rebuild handling into `shetabpy dev` on `.tsx`/`.ts`/`.css` edits and reload the SSR worker cleanly.
-- **Tests:** Real Node + Vite SSR HTML output, client hydration verification, XSS props escaping, Vite manifest asset lookup, worker reuse across requests, worker crash/timeout recovery, and proof that non-React apps run with Node/Vite absent.
+- [x] **Tests:** Real Node + Vite SSR HTML output, client hydration verification, XSS props escaping, Vite manifest asset lookup, worker reuse across requests, worker crash/timeout recovery, and proof that non-React apps run with Node/Vite absent.
 
 ---
 

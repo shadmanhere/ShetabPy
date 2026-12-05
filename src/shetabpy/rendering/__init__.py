@@ -12,6 +12,17 @@ from shetabpy.rendering.html import (
     safe_html,
     safe_json_for_script,
 )
+from shetabpy.rendering.react import (
+    AssetEntry,
+    AssetManifest,
+    FrontendBuildResult,
+    FrontendBundler,
+    NodeSSRPool,
+    React,
+    ReactConfig,
+    ReactRenderer,
+    ViteBundler,
+)
 from shetabpy.rendering.registry import RenderRegistry
 from shetabpy.rendering.static import (
     StaticFileResponder,
@@ -37,8 +48,16 @@ __all__ = [
     "HTML",
     "HTML_RENDER_MODES",
     "VALID_RENDER_MODES",
+    "AssetEntry",
+    "AssetManifest",
+    "FrontendBuildResult",
+    "FrontendBundler",
     "JinjaTemplateEngine",
+    "NodeSSRPool",
     "PythonHTMLRenderer",
+    "React",
+    "ReactConfig",
+    "ReactRenderer",
     "RenderEngine",
     "RenderMode",
     "RenderRegistry",
@@ -50,6 +69,7 @@ __all__ = [
     "StreamingHTMLResponse",
     "Template",
     "TemplateConfig",
+    "ViteBundler",
     "dispatch_python_html_result",
     "escape_html",
     "guess_content_type",

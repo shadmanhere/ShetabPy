@@ -26,7 +26,11 @@ from shetabpy.core.compiler import (
     build_compiled_artifacts,
     build_registry,
 )
-from shetabpy.core.discovery import load_pyproject_scan_config, load_pyproject_templates_config
+from shetabpy.core.discovery import (
+    load_pyproject_react_config,
+    load_pyproject_scan_config,
+    load_pyproject_templates_config,
+)
 from shetabpy.core.metadata import RouteDefinition
 from shetabpy.deployment.adapters import (
     PersistentWorkerAdapter,
@@ -34,6 +38,8 @@ from shetabpy.deployment.adapters import (
     load_compiled_app_from_path,
 )
 from shetabpy.exceptions import ShetabError
+from shetabpy.rendering.react.bundler import FRONTEND_EXTENSIONS, validate_react_references
+from shetabpy.rendering.react.types import ReactConfig
 from shetabpy.rendering.templates.compiler import (
     TEMPLATE_EXTENSIONS,
     validate_template_references,
@@ -147,6 +153,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
             or TemplateConfig()
         )
         validate_template_references(bundle.registry.routes, tpl_cfg)
+    if any((r.render_mode or default_mode) == "react" for r in bundle.registry.routes) or (
+        bundle.app_settings is not None and bundle.app_settings.react is not None
+    ):
+        react_cfg = (
+            (bundle.app_settings.react if bundle.app_settings is not None else None)
+            or load_pyproject_react_config()
+            or ReactConfig()
+        )
+        validate_react_references(bundle.registry.routes, react_cfg)
     print(
         f"Check passed: {len(bundle.registry.routes)} route(s) and "
         f"{len(bundle.di_graph.providers)} provider(s) validated across "
@@ -254,11 +269,24 @@ def _cmd_dev(args: argparse.Namespace) -> int:
         tpl_cfg = (
             bundle.app_settings.templates if bundle.app_settings is not None else None
         ) or load_pyproject_templates_config()
-        extra_paths = (
-            tuple(Path(d).resolve() for d in tpl_cfg.directories if Path(d).exists())
-            if tpl_cfg is not None
-            else ()
-        )
+        react_cfg = (
+            bundle.app_settings.react if bundle.app_settings is not None else None
+        ) or load_pyproject_react_config()
+        extra_paths_list: list[Path] = []
+        extra_exts: set[str] = set()
+        if tpl_cfg is not None:
+            for d in tpl_cfg.directories:
+                p = Path(d).resolve()
+                if p.exists():
+                    extra_paths_list.append(p)
+            if extra_paths_list:
+                extra_exts.update(TEMPLATE_EXTENSIONS)
+        if react_cfg is not None:
+            fe_path = Path(react_cfg.frontend_dir).resolve()
+            if fe_path.exists():
+                extra_paths_list.append(fe_path)
+                extra_exts.update(FRONTEND_EXTENSIONS)
+        extra_paths = tuple(extra_paths_list)
         watch_profile = RuntimeProfile(
             mode="persistent",
             host=host,
@@ -271,7 +299,7 @@ def _cmd_dev(args: argparse.Namespace) -> int:
             scan_modules,
             output_dir,
             extra_watch_paths=extra_paths,
-            extra_extensions=TEMPLATE_EXTENSIONS if extra_paths else frozenset(),
+            extra_extensions=frozenset(extra_exts),
         ):
             PersistentWorkerAdapter.run(
                 "shetabpy.deployment.adapters:load_compiled_app_from_env",

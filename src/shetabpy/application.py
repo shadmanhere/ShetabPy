@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 from types import TracebackType
 from typing import cast
 from uuid import uuid4
@@ -56,6 +57,9 @@ from shetabpy.http.security import (
 )
 from shetabpy.logging import configure_logging
 from shetabpy.rendering.html import render_html_error_page
+from shetabpy.rendering.react.renderer import ReactRenderer
+from shetabpy.rendering.react.runtime import NodeSSRPool
+from shetabpy.rendering.react.types import ReactConfig
 from shetabpy.rendering.registry import RenderRegistry
 from shetabpy.rendering.static import StaticMount
 from shetabpy.rendering.templates.engine import JinjaTemplateEngine, TemplateConfig
@@ -91,6 +95,7 @@ class Shetab:
         render_registry: RenderRegistry | None = None,
         static_mounts: Sequence[StaticMount] | None = None,
         templates: TemplateConfig | None = None,
+        react: ReactConfig | None = None,
         auto_discover: bool = True,
     ) -> None:
         if config is None:
@@ -131,6 +136,9 @@ class Shetab:
         )
         self._static_mounts: list[StaticMount] = list(static_mounts or ())
         self._templates_config: TemplateConfig | None = templates
+        self._react_config: ReactConfig | None = react
+        self._react_pool: NodeSSRPool | None = None
+        self._react_lifecycle_attached: bool = False
         self._compiled: CompiledApplication | None = None
         self._req_id_prefix: str = uuid4().hex[:16]
         self._req_counter: itertools.count[int] = itertools.count(1)
@@ -214,6 +222,30 @@ class Shetab:
                 else TemplateConfig(auto_reload=not self.config.is_production)
             )
             self._render_registry.register("template", JinjaTemplateEngine(tpl_cfg))
+        needs_react_engine = (
+            self._react_config is not None
+            or self._render_registry.default_mode == "react"
+            or any(r.render_mode == "react" for r in registry.routes)
+        )
+        if needs_react_engine and not self._render_registry.has("react"):
+            react_cfg = self._react_config if self._react_config is not None else ReactConfig()
+            pool = NodeSSRPool(react_cfg)
+            self._react_pool = pool
+            self._render_registry.register("react", ReactRenderer(react_cfg, pool=pool))
+            if not self._react_lifecycle_attached:
+                self.lifecycle.on_startup(pool.startup)
+                self.lifecycle.on_shutdown(pool.shutdown)
+                self._react_lifecycle_attached = True
+            if Path(react_cfg.assets_dir).is_dir() and not any(
+                m.url_prefix == react_cfg.assets_url_prefix for m in self._static_mounts
+            ):
+                self._static_mounts.append(
+                    StaticMount(
+                        url_prefix=react_cfg.assets_url_prefix,
+                        directory=react_cfg.assets_dir,
+                        immutable=True,
+                    )
+                )
         compiled = compile_registry(
             registry,
             container=self.container,
@@ -270,6 +302,11 @@ class Shetab:
     def templates_config(self) -> TemplateConfig | None:
         """Return TemplateConfig configured on this application, if any."""
         return self._templates_config
+
+    @property
+    def react_config(self) -> ReactConfig | None:
+        """Return ReactConfig configured on this application, if any."""
+        return self._react_config
 
     def mount_static(
         self,

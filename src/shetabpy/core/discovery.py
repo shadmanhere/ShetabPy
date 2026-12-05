@@ -17,6 +17,7 @@ from typing import cast
 from shetabpy.di.providers import get_provider_metadata, get_service_metadata
 from shetabpy.exceptions import CompilationError
 from shetabpy.http.security import CORSConfig, SecurityHeadersConfig
+from shetabpy.rendering.react.types import ReactConfig
 from shetabpy.rendering.static import StaticMount
 from shetabpy.rendering.templates.engine import TemplateConfig
 from shetabpy.rendering.types import RenderingConfig
@@ -63,6 +64,7 @@ class AppBuildSettings:
     rendering: RenderingConfig | None = None
     static_mounts: tuple[StaticMount, ...] = ()
     templates: TemplateConfig | None = None
+    react: ReactConfig | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +159,8 @@ def _extract_app_settings(
     static_raw = cast("tuple[object, ...]", getattr(app_obj, "static_mounts", ()))
     templates_raw = getattr(app_obj, "templates_config", None)
     templates_cfg = templates_raw if isinstance(templates_raw, TemplateConfig) else None
+    react_raw = getattr(app_obj, "react_config", None)
+    react_cfg = react_raw if isinstance(react_raw, ReactConfig) else None
     return AppBuildSettings(
         cors=cors,
         security_headers=security_headers,
@@ -166,6 +170,7 @@ def _extract_app_settings(
         rendering=rendering,
         static_mounts=tuple(m for m in static_raw if isinstance(m, StaticMount)),
         templates=templates_cfg,
+        react=react_cfg,
     )
 
 
@@ -428,4 +433,46 @@ def load_pyproject_templates_config(cwd: Path | None = None) -> TemplateConfig |
         autoescape=autoescape,
         strict_undefined=strict_undefined,
         auto_reload=auto_reload,
+    )
+
+
+def load_pyproject_react_config(cwd: Path | None = None) -> ReactConfig | None:
+    """Load [tool.shetabpy.react] settings from pyproject.toml if present."""
+    shetab_cfg = _read_shetab_pyproject_table(cwd)
+    if shetab_cfg is None:
+        return None
+    react_raw = shetab_cfg.get("react")
+    if not isinstance(react_raw, dict):
+        return None
+    rc = cast("dict[str, object]", react_raw)
+
+    def _str(key: str, default: str) -> str:
+        val = rc.get(key, default)
+        if not isinstance(val, str) or not val.strip():
+            raise CompilationError(f"[tool.shetabpy.react].{key} must be a non-empty string.")
+        return val
+
+    workers_raw = rc.get("ssr_workers", 1)
+    if not isinstance(workers_raw, int) or isinstance(workers_raw, bool) or workers_raw < 1:
+        raise CompilationError("[tool.shetabpy.react].ssr_workers must be a positive integer.")
+    timeout_raw = rc.get("ssr_timeout_seconds", 5.0)
+    if (
+        not isinstance(timeout_raw, (int, float))
+        or isinstance(timeout_raw, bool)
+        or timeout_raw <= 0
+    ):
+        raise CompilationError(
+            "[tool.shetabpy.react].ssr_timeout_seconds must be a positive number."
+        )
+
+    return ReactConfig(
+        frontend_dir=_str("frontend_dir", "frontend"),
+        pages_dir=_str("pages_dir", "frontend/pages"),
+        assets_url_prefix=_str("assets_url_prefix", "/_shetab/assets"),
+        assets_dir=_str("assets_dir", ".shetab/assets"),
+        ssr_dir=_str("ssr_dir", ".shetab/ssr"),
+        ssr_workers=workers_raw,
+        ssr_timeout_seconds=float(timeout_raw),
+        node_executable=_str("node_executable", "node"),
+        title=_str("title", "ShetabPy App"),
     )
