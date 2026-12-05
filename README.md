@@ -76,7 +76,7 @@ dependencies = ["shetabpy"]
 [tool.uv.sources]
 shetabpy = { git = "https://github.com/shadmanhere/ShetabPy.git", branch = "main" }
 # Or pin a release tag:
-# shetabpy = { git = "https://github.com/shadmanhere/ShetabPy.git", tag = "v0.2.0" }
+# shetabpy = { git = "https://github.com/shadmanhere/ShetabPy.git", tag = "v0.2.1" }
 ```
 
 Then install, develop, build, and run:
@@ -112,7 +112,7 @@ uv sync --upgrade-package shetabpy
 uv run shetabpy skills update
 ```
 
-Once published to PyPI, remove the `shetabpy = { git = ... }` line from `[tool.uv.sources]`, keep `"shetabpy>=0.2.0"` in `dependencies`, and run `uv sync` — no application code changes are required.
+Once published to PyPI, remove the `shetabpy = { git = ... }` line from `[tool.uv.sources]`, keep `"shetabpy>=0.2.1"` in `dependencies`, and run `uv sync` — no application code changes are required.
 
 ---
 

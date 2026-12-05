@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-05
+
+### Added
+- Standalone cross-platform `shetabpy` CLI binaries (`shetabpy-windows-x86_64.exe`, `shetabpy-0.2.1-setup.exe`, `shetabpy-linux-x86_64`, `shetabpy-macos-arm64`) built with PyInstaller via `scripts/cli_entrypoint.py` (automatically delegating project-scoped commands to local `.venv` when present).
+- One-line cross-platform installers (`scripts/install.ps1` and `scripts/install.sh`) with `SHA256SUMS.txt` checksum verification and `PATH` setup.
+- Automated `.github/workflows/release.yml` CI/CD pipeline running `ruff`, `pyright`, `pytest` (including Node/Vite integration tests), cross-platform binary builds, `uv build`, and GitHub Release publishing on `v*` tags.
+
 ## [0.2.0] - 2026-12-05
 
 **v0.2.0 Multi-Mode Rendering & CLI Scaffolding** release of ShetabPy.
