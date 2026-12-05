@@ -14,6 +14,9 @@ from shetabpy.core.metadata import RenderMode
 from shetabpy.exceptions import ConfigurationError, RenderError
 from shetabpy.http.headers import MutableHeaders, SameSite, format_set_cookie
 from shetabpy.http.response import Response
+from shetabpy.rendering.html import SafeHTML
+from shetabpy.rendering.images.helpers import build_image_url, image_tag
+from shetabpy.rendering.images.types import ImageConfig, ImageManifest
 from shetabpy.rendering.types import RenderResult
 
 if TYPE_CHECKING:
@@ -122,7 +125,13 @@ class JinjaTemplateEngine:
 
     mode: RenderMode = "template"
 
-    def __init__(self, config: TemplateConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: TemplateConfig | None = None,
+        *,
+        images_config: ImageConfig | None = None,
+        image_manifest: ImageManifest | None = None,
+    ) -> None:
         import_jinja2()
         try:
             import jinja2
@@ -133,6 +142,8 @@ class JinjaTemplateEngine:
             ) from exc
 
         self._config: TemplateConfig = config if config is not None else TemplateConfig()
+        self._images_config: ImageConfig | None = images_config
+        self._image_manifest: ImageManifest | None = image_manifest
 
         auto_reload = (
             (self._config.compiled_dir is None)
@@ -167,6 +178,59 @@ class JinjaTemplateEngine:
             undefined=undefined_cls,
             auto_reload=auto_reload,
         )
+        effective_img_cfg = (
+            self._images_config if self._images_config is not None else ImageConfig()
+        )
+        effective_manifest = self._image_manifest
+
+        def _shetab_image_global(
+            src: str,
+            alt: str,
+            *,
+            width: int | None = None,
+            height: int | None = None,
+            sizes: str | None = None,
+            quality: int | None = None,
+            priority: bool = False,
+            fill: bool = False,
+            placeholder: str = "empty",
+            blur_data_url: str | None = None,
+            unoptimized: bool | None = None,
+            class_name: str | None = None,
+        ) -> SafeHTML:
+            resolved_placeholder = "blur" if placeholder == "blur" else "empty"
+            return image_tag(
+                src,
+                alt,
+                width=width,
+                height=height,
+                sizes=sizes,
+                quality=quality,
+                priority=priority,
+                fill=fill,
+                placeholder=resolved_placeholder,
+                blur_data_url=blur_data_url,
+                unoptimized=unoptimized,
+                class_name=class_name,
+                config=effective_img_cfg,
+                manifest=effective_manifest,
+            )
+
+        def _image_url_global(
+            src: str,
+            width: int,
+            quality: int | None = None,
+        ) -> str:
+            q = quality if quality is not None else effective_img_cfg.default_quality
+            return build_image_url(
+                src,
+                width=width,
+                quality=q,
+                endpoint=effective_img_cfg.endpoint,
+            )
+
+        self._env.globals["shetab_image"] = _shetab_image_global  # pyright: ignore[reportArgumentType]
+        self._env.globals["image_url"] = _image_url_global  # pyright: ignore[reportArgumentType]
         self._template_error_cls: type[TemplateError] = jinja2.TemplateError
         self._template_not_found_cls: type[TemplateNotFound] = jinja2.TemplateNotFound
 

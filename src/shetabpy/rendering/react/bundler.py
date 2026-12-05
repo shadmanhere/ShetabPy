@@ -15,6 +15,7 @@ from typing import Protocol, cast
 
 from shetabpy.core.metadata import RouteDefinition
 from shetabpy.exceptions import CompilationError, ConfigurationError
+from shetabpy.rendering.images.types import ImageConfig, ImageManifest
 from shetabpy.rendering.react.routing import FileRoute, FileRoutingManifest, discover_file_routes
 from shetabpy.rendering.react.types import ReactConfig
 
@@ -439,6 +440,180 @@ def _build_shetab_router_source(
     return ("\n".join(lines), component_vars)
 
 
+def _build_shetab_image_tsx(
+    images_config: ImageConfig | None,
+    image_manifest: ImageManifest | None,
+) -> str:
+    cfg = images_config if images_config is not None else ImageConfig()
+    manifest_dict = image_manifest.to_dict() if image_manifest is not None else {}
+    return f"""import React, {{ useState }} from "react";
+
+interface ImageManifestItem {{
+  src: string;
+  width: number;
+  height: number;
+  format: string;
+  blur_data_url?: string;
+}}
+
+const IMAGE_ENDPOINT = {json.dumps(cfg.endpoint)};
+const ALLOWED_WIDTHS: number[] = {json.dumps(list(cfg.allowed_widths))};
+const DEFAULT_QUALITY = {cfg.default_quality};
+const GLOBAL_UNOPTIMIZED = {json.dumps(cfg.unoptimized)};
+const IMAGE_MANIFEST: Record<string, ImageManifestItem> = {json.dumps(manifest_dict)};
+
+export interface ImageLoaderParams {{
+  src: string;
+  width: number;
+  quality?: number;
+}}
+
+export interface ImageProps
+  extends Omit<
+    React.ImgHTMLAttributes<HTMLImageElement>,
+    "src" | "width" | "height" | "placeholder"
+  > {{
+  src: string;
+  alt: string;
+  width?: number;
+  height?: number;
+  fill?: boolean;
+  sizes?: string;
+  quality?: number;
+  priority?: boolean;
+  placeholder?: "empty" | "blur";
+  blurDataURL?: string;
+  unoptimized?: boolean;
+  loader?: (params: ImageLoaderParams) => string;
+}}
+
+function normalizeManifestKey(src: string): string {{
+  if (src.startsWith("/")) return src;
+  if (
+    src.startsWith("http://") ||
+    src.startsWith("https://") ||
+    src.startsWith("data:")
+  ) {{
+    return src;
+  }}
+  return "/" + src.replace(/^\\/+/, "");
+}}
+
+export function getImageUrl({{
+  src,
+  width,
+  quality = DEFAULT_QUALITY,
+}}: ImageLoaderParams): string {{
+  return `${{IMAGE_ENDPOINT}}?url=${{encodeURIComponent(src)}}&w=${{width}}&q=${{quality}}`;
+}}
+
+function selectWidths(targetWidth?: number): number[] {{
+  if (!targetWidth) {{
+    return ALLOWED_WIDTHS.filter((w) => w >= 384);
+  }}
+  const upper = targetWidth * 2;
+  const filtered = ALLOWED_WIDTHS.filter((w) => w >= targetWidth && w <= upper);
+  if (filtered.length > 0) return filtered;
+  let nearest = ALLOWED_WIDTHS[0] ?? targetWidth;
+  let bestDiff = Math.abs(nearest - targetWidth);
+  for (const w of ALLOWED_WIDTHS) {{
+    const diff = Math.abs(w - targetWidth);
+    if (diff < bestDiff) {{
+      nearest = w;
+      bestDiff = diff;
+    }}
+  }}
+  return [nearest];
+}}
+
+export function Image({{
+  src,
+  alt,
+  width,
+  height,
+  fill = false,
+  sizes,
+  quality = DEFAULT_QUALITY,
+  priority = false,
+  placeholder = "empty",
+  blurDataURL,
+  unoptimized,
+  loader = getImageUrl,
+  loading,
+  decoding,
+  style,
+  onLoad,
+  ...rest
+}}: ImageProps) {{
+  const [loaded, setLoaded] = useState(false);
+  const manifestItem = IMAGE_MANIFEST[normalizeManifestKey(src)];
+  const resolvedWidth = width ?? manifestItem?.width;
+  const resolvedHeight =
+    height ??
+    (manifestItem
+      ? resolvedWidth && manifestItem.width > 0
+        ? Math.max(1, Math.round(manifestItem.height * (resolvedWidth / manifestItem.width)))
+        : manifestItem.height
+      : undefined);
+  const resolvedBlur = blurDataURL ?? manifestItem?.blur_data_url;
+  const skipOpt = (unoptimized ?? GLOBAL_UNOPTIMIZED) || src.startsWith("data:");
+
+  let finalSrc = src;
+  let finalSrcSet: string | undefined = undefined;
+  if (!skipOpt) {{
+    const widths = selectWidths(resolvedWidth);
+    const fallbackWidth = widths[widths.length - 1] ?? resolvedWidth ?? 640;
+    finalSrc = loader({{ src, width: fallbackWidth, quality }});
+    finalSrcSet = widths
+      .map((w) => `${{loader({{ src, width: w, quality }})}} ${{w}}w`)
+      .join(", ");
+  }}
+
+  const mergedStyle: React.CSSProperties = {{
+    ...(fill
+      ? {{
+          position: "absolute",
+          height: "100%",
+          width: "100%",
+          inset: 0,
+          objectFit: "cover",
+        }}
+      : {{}}),
+    ...(placeholder === "blur" && resolvedBlur && !loaded
+      ? {{
+          backgroundSize: "cover",
+          backgroundPosition: "center",
+          backgroundImage: `url("${{resolvedBlur}}")`,
+        }}
+      : {{}}),
+    ...style,
+  }};
+
+  const handleLoad: React.ReactEventHandler<HTMLImageElement> = (evt) => {{
+    setLoaded(true);
+    if (onLoad) onLoad(evt);
+  }};
+
+  return React.createElement("img", {{
+    ...rest,
+    src: finalSrc,
+    srcSet: finalSrcSet,
+    alt,
+    sizes,
+    width: fill ? undefined : resolvedWidth,
+    height: fill ? undefined : resolvedHeight,
+    loading: loading ?? (priority ? "eager" : "lazy"),
+    decoding: decoding ?? (priority ? "sync" : "async"),
+    fetchPriority: priority ? "high" : undefined,
+    style: Object.keys(mergedStyle).length > 0 ? mergedStyle : undefined,
+    onLoad: handleLoad,
+  }});
+}}
+
+export default Image;
+"""
+
+
 class ViteBundler:
     """Vite-backed FrontendBundler building client hydration and SSR bundles."""
 
@@ -448,6 +623,8 @@ class ViteBundler:
         *,
         output_dir: Path,
         pages: Mapping[str, str],
+        images_config: ImageConfig | None = None,
+        image_manifest: ImageManifest | None = None,
     ) -> FrontendBuildResult:
         """Run `vite build` (client + manifest) and `vite build --ssr`, writing worker.mjs."""
         frontend_dir = Path(config.frontend_dir)
@@ -476,6 +653,11 @@ class ViteBundler:
         entries_dir.mkdir(parents=True, exist_ok=True)
         assets_dir = output_dir / "assets"
         ssr_dir = output_dir / "ssr"
+
+        (entries_dir / "shetab-image.tsx").write_text(
+            _build_shetab_image_tsx(images_config, image_manifest),
+            encoding="utf-8",
+        )
 
         client_inputs: dict[str, str] = {}
         if has_router:
@@ -677,6 +859,11 @@ const clientInputs = {json.dumps(client_inputs_rel, indent=2)};
 
 export default defineConfig(({{ isSsrBuild }}) => ({{
   base: {json.dumps(base_url)},
+  resolve: {{
+    alias: {{
+      "shetabpy/image": path.resolve(__dirname, "shetab-image.tsx"),
+    }},
+  }},
   esbuild: {{
     jsx: "automatic",
   }},

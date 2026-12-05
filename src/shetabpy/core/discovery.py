@@ -17,6 +17,14 @@ from typing import cast
 from shetabpy.di.providers import get_provider_metadata, get_service_metadata
 from shetabpy.exceptions import CompilationError
 from shetabpy.http.security import CORSConfig, SecurityHeadersConfig
+from shetabpy.rendering.images.types import (
+    DEFAULT_DEVICE_SIZES,
+    DEFAULT_FORMATS,
+    DEFAULT_IMAGE_SIZES,
+    ImageConfig,
+    ImageFormat,
+    RemoteImagePattern,
+)
 from shetabpy.rendering.react.types import ReactConfig
 from shetabpy.rendering.static import StaticMount
 from shetabpy.rendering.templates.engine import TemplateConfig
@@ -65,6 +73,7 @@ class AppBuildSettings:
     static_mounts: tuple[StaticMount, ...] = ()
     templates: TemplateConfig | None = None
     react: ReactConfig | None = None
+    images: ImageConfig | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +170,8 @@ def _extract_app_settings(
     templates_cfg = templates_raw if isinstance(templates_raw, TemplateConfig) else None
     react_raw = getattr(app_obj, "react_config", None)
     react_cfg = react_raw if isinstance(react_raw, ReactConfig) else None
+    images_raw = getattr(app_obj, "images_config", None)
+    images_cfg = images_raw if isinstance(images_raw, ImageConfig) else None
     return AppBuildSettings(
         cors=cors,
         security_headers=security_headers,
@@ -171,6 +182,7 @@ def _extract_app_settings(
         static_mounts=tuple(m for m in static_raw if isinstance(m, StaticMount)),
         templates=templates_cfg,
         react=react_cfg,
+        images=images_cfg,
     )
 
 
@@ -488,4 +500,107 @@ def load_pyproject_react_config(cwd: Path | None = None) -> ReactConfig | None:
         file_routing=file_routing,
         router=router,
         route_prefix=route_prefix,
+    )
+
+
+def load_pyproject_images_config(cwd: Path | None = None) -> ImageConfig | None:
+    """Load [tool.shetabpy.images] settings from pyproject.toml if present."""
+    shetab_cfg = _read_shetab_pyproject_table(cwd)
+    if shetab_cfg is None:
+        return None
+    img_raw = shetab_cfg.get("images")
+    if not isinstance(img_raw, dict):
+        return None
+    ic = cast("dict[str, object]", img_raw)
+
+    endpoint = ic.get("endpoint", "/_shetab/image")
+    if not isinstance(endpoint, str):
+        raise CompilationError("[tool.shetabpy.images].endpoint must be a string.")
+
+    dirs_raw = ic.get("source_dirs", ["public"])
+    if not isinstance(dirs_raw, list) or not all(
+        isinstance(item, str) for item in cast("list[object]", dirs_raw)
+    ):
+        raise CompilationError("[tool.shetabpy.images].source_dirs must be a list of strings.")
+    source_dirs = tuple(cast("list[str]", dirs_raw))
+
+    cache_dir = ic.get("cache_dir", ".shetab/cache/images")
+    if not isinstance(cache_dir, str):
+        raise CompilationError("[tool.shetabpy.images].cache_dir must be a string.")
+
+    def _int_tuple(key: str, default: tuple[int, ...]) -> tuple[int, ...]:
+        raw_val = ic.get(key)
+        if raw_val is None:
+            return default
+        if not isinstance(raw_val, list) or not all(
+            isinstance(x, int) and not isinstance(x, bool) for x in cast("list[object]", raw_val)
+        ):
+            raise CompilationError(f"[tool.shetabpy.images].{key} must be a list of integers.")
+        return tuple(cast("list[int]", raw_val))
+
+    formats_raw = ic.get("formats")
+    if formats_raw is None:
+        formats: tuple[ImageFormat, ...] = DEFAULT_FORMATS
+    elif isinstance(formats_raw, list) and all(
+        item in ("image/avif", "image/webp") for item in cast("list[object]", formats_raw)
+    ):
+        formats = tuple(cast("list[ImageFormat]", formats_raw))
+    else:
+        raise CompilationError(
+            "[tool.shetabpy.images].formats must be a list of 'image/avif' / 'image/webp'."
+        )
+
+    default_quality = ic.get("default_quality", 75)
+    if not isinstance(default_quality, int) or isinstance(default_quality, bool):
+        raise CompilationError("[tool.shetabpy.images].default_quality must be an integer.")
+
+    minimum_cache_ttl = ic.get("minimum_cache_ttl", 60)
+    if not isinstance(minimum_cache_ttl, int) or isinstance(minimum_cache_ttl, bool):
+        raise CompilationError("[tool.shetabpy.images].minimum_cache_ttl must be an integer.")
+
+    dangerously_allow_svg = ic.get("dangerously_allow_svg", False)
+    if not isinstance(dangerously_allow_svg, bool):
+        raise CompilationError("[tool.shetabpy.images].dangerously_allow_svg must be a boolean.")
+
+    unoptimized = ic.get("unoptimized", False)
+    if not isinstance(unoptimized, bool):
+        raise CompilationError("[tool.shetabpy.images].unoptimized must be a boolean.")
+
+    patterns_raw = ic.get("remote_patterns", [])
+    remote_patterns: list[RemoteImagePattern] = []
+    if not isinstance(patterns_raw, list):
+        raise CompilationError("[tool.shetabpy.images].remote_patterns must be a list of tables.")
+    for item in cast("list[object]", patterns_raw):
+        if not isinstance(item, dict):
+            raise CompilationError("[tool.shetabpy.images].remote_patterns entries must be tables.")
+        p = cast("dict[str, object]", item)
+        proto = p.get("protocol", "https")
+        hostname = p.get("hostname")
+        port = p.get("port", "")
+        pathname = p.get("pathname", "/**")
+        if proto not in ("http", "https") or not isinstance(hostname, str):
+            raise CompilationError("[tool.shetabpy.images].remote_patterns entry is invalid.")
+        if not isinstance(port, str) or not isinstance(pathname, str):
+            raise CompilationError("[tool.shetabpy.images].remote_patterns entry is invalid.")
+        remote_patterns.append(
+            RemoteImagePattern(
+                protocol="http" if proto == "http" else "https",
+                hostname=hostname,
+                port=port,
+                pathname=pathname,
+            )
+        )
+
+    return ImageConfig(
+        endpoint=endpoint,
+        source_dirs=source_dirs,
+        cache_dir=cache_dir,
+        device_sizes=_int_tuple("device_sizes", DEFAULT_DEVICE_SIZES),
+        image_sizes=_int_tuple("image_sizes", DEFAULT_IMAGE_SIZES),
+        formats=formats,
+        default_quality=default_quality,
+        minimum_cache_ttl=minimum_cache_ttl,
+        dangerously_allow_svg=dangerously_allow_svg,
+        remote_patterns=tuple(remote_patterns),
+        unoptimized=unoptimized,
     )

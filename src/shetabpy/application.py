@@ -57,6 +57,7 @@ from shetabpy.http.security import (
 )
 from shetabpy.logging import configure_logging
 from shetabpy.rendering.html import render_html_error_page
+from shetabpy.rendering.images.types import ImageConfig, ImageManifest
 from shetabpy.rendering.react.bundler import extract_static_react_references
 from shetabpy.rendering.react.renderer import ReactRenderer
 from shetabpy.rendering.react.runtime import NodeSSRPool
@@ -98,6 +99,7 @@ class Shetab:
         static_mounts: Sequence[StaticMount] | None = None,
         templates: TemplateConfig | None = None,
         react: ReactConfig | None = None,
+        images: ImageConfig | None = None,
         auto_discover: bool = True,
     ) -> None:
         if config is None:
@@ -139,6 +141,7 @@ class Shetab:
         self._static_mounts: list[StaticMount] = list(static_mounts or ())
         self._templates_config: TemplateConfig | None = templates
         self._react_config: ReactConfig | None = react
+        self._images_config: ImageConfig | None = images
         self._react_pool: NodeSSRPool | None = None
         self._react_lifecycle_attached: bool = False
         self._compiled: CompiledApplication | None = None
@@ -224,7 +227,18 @@ class Shetab:
                 if self._templates_config is not None
                 else TemplateConfig(auto_reload=not self.config.is_production)
             )
-            self._render_registry.register("template", JinjaTemplateEngine(tpl_cfg))
+            img_manifest = None
+            manifest_file = Path(".shetab/image-manifest.json")
+            if self._images_config is not None and manifest_file.is_file():
+                img_manifest = ImageManifest.from_file(manifest_file)
+            self._render_registry.register(
+                "template",
+                JinjaTemplateEngine(
+                    tpl_cfg,
+                    images_config=self._images_config,
+                    image_manifest=img_manifest,
+                ),
+            )
         needs_react_engine = (
             self._react_config is not None
             or self._render_registry.default_mode == "react"
@@ -267,6 +281,7 @@ class Shetab:
             max_body_bytes=self.config.max_request_body_bytes,
             render_registry=self._render_registry,
             static_mounts=self._static_mounts,
+            images_config=self._images_config,
         )
         self._compiled = compiled
         self._http_handler = compiled.http_handler
@@ -322,6 +337,11 @@ class Shetab:
     def react_config(self) -> ReactConfig | None:
         """Return ReactConfig configured on this application, if any."""
         return self._react_config
+
+    @property
+    def images_config(self) -> ImageConfig | None:
+        """Return ImageConfig configured on this application, if any."""
+        return self._images_config
 
     def mount_static(
         self,

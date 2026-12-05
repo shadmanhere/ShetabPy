@@ -29,6 +29,7 @@ from shetabpy.core.discovery import (
     AppBuildSettings,
     DiscoveryResult,
     discover_from_modules,
+    load_pyproject_images_config,
     load_pyproject_react_config,
     load_pyproject_templates_config,
 )
@@ -47,6 +48,12 @@ from shetabpy.http.headers import Headers, parse_cookies
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
 from shetabpy.rendering.html import SafeHTML, dispatch_python_html_result
+from shetabpy.rendering.images import (
+    ImageConfig,
+    ImageManifest,
+    ImageOptimizerResponder,
+    build_image_manifest,
+)
 from shetabpy.rendering.react.bundler import (
     FrontendBundler,
     ViteBundler,
@@ -810,6 +817,7 @@ def compile_registry(
     max_body_bytes: int = 1_048_576,
     render_registry: RenderRegistry | None = None,
     static_mounts: Sequence[StaticMount] = (),
+    images_config: ImageConfig | None = None,
 ) -> CompiledApplication:
     """Compile a frozen RouteRegistry into an O(1)+trie ASGI HTTPHandler."""
     registry.freeze()
@@ -821,6 +829,7 @@ def compile_registry(
             render_registry=render_registry,
         )
     )
+    image_responder = ImageOptimizerResponder(images_config) if images_config is not None else None
     static_responder = StaticFileResponder(static_mounts) if static_mounts else None
 
     async def http_handler(scope: HTTPScope, receive: Receive, send: Send) -> None:
@@ -842,6 +851,8 @@ def compile_registry(
                 headers={"Allow": allow_header},
                 error_code="method_not_allowed",
             )
+        if image_responder is not None and await image_responder.try_serve(scope, receive, send):
+            return
         if static_responder is not None and await static_responder.try_serve(scope, receive, send):
             return
         raise HTTPException(404, "Not Found", error_code="not_found")
@@ -1091,6 +1102,8 @@ def render_compiled_app_source(
     templates_config: TemplateConfig | None = None,
     compiled_templates_dir: str | None = None,
     react_config: ReactConfig | None = None,
+    images_config: ImageConfig | None = None,
+    image_manifest_path: str | None = None,
     ssg_pages: Sequence[SSGPageRecord] = (),
 ) -> str:
     """Generate deterministic Python source code for pre-wired AOT request dispatch."""
@@ -1161,6 +1174,26 @@ def render_compiled_app_source(
                     f"ReactConfig.{field_label} ({path_val!r}) must be a project-relative path "
                     "for portable AOT builds."
                 )
+
+    resolved_images: ImageConfig | None = (
+        images_config
+        or (app_settings.images if app_settings is not None else None)
+        or load_pyproject_images_config()
+    )
+    if resolved_images is not None:
+        for img_dir in resolved_images.source_dirs:
+            if Path(img_dir).is_absolute():
+                raise ConfigurationError(
+                    f"ImageConfig.source_dirs entry {img_dir!r} must be a project-relative path."
+                )
+        if Path(resolved_images.cache_dir).is_absolute():
+            raise ConfigurationError(
+                f"ImageConfig.cache_dir {resolved_images.cache_dir!r} must be project-relative."
+            )
+    if image_manifest_path is not None and Path(image_manifest_path).is_absolute():
+        raise ConfigurationError(
+            f"Image manifest path {image_manifest_path!r} must be project-relative."
+        )
 
     combined_static_mounts: list[StaticMount] = (
         list(app_settings.static_mounts) if app_settings is not None else []
@@ -1277,6 +1310,11 @@ def render_compiled_app_source(
     if resolved_templates is not None:
         lines.append(
             "from shetabpy.rendering.templates.engine import JinjaTemplateEngine, TemplateConfig"
+        )
+    if resolved_images is not None:
+        lines.append(
+            "from shetabpy.rendering.images import ("
+            "ImageConfig, ImageManifest, ImageOptimizerResponder, RemoteImagePattern)"
         )
     if resolved_react is not None and has_runtime_react:
         has_file_routes = any(get_file_route_marker(r.handler) is not None for r in routes)
@@ -1919,6 +1957,43 @@ def render_compiled_app_source(
         app_option_lines.append(")")
         app_option_lines.append("_STATIC_RESPONDER = StaticFileResponder(_DEFAULT_STATIC_MOUNTS)")
         shetab_ctor_extra_args.append("static_mounts=_DEFAULT_STATIC_MOUNTS")
+    if resolved_images is not None:
+        rel_src_dirs = tuple(Path(d).as_posix() for d in resolved_images.source_dirs)
+        rel_cache_dir = Path(resolved_images.cache_dir).as_posix()
+        app_option_lines.extend(
+            [
+                "_DEFAULT_IMAGES = ImageConfig(",
+                f"    endpoint={resolved_images.endpoint!r},",
+                f"    source_dirs={rel_src_dirs!r},",
+                f"    cache_dir={rel_cache_dir!r},",
+                f"    device_sizes={resolved_images.device_sizes!r},",
+                f"    image_sizes={resolved_images.image_sizes!r},",
+                f"    formats={resolved_images.formats!r},",
+                f"    default_quality={resolved_images.default_quality!r},",
+                f"    minimum_cache_ttl={resolved_images.minimum_cache_ttl!r},",
+                f"    dangerously_allow_svg={resolved_images.dangerously_allow_svg!r},",
+                f"    content_security_policy={resolved_images.content_security_policy!r},",
+                f"    max_source_bytes={resolved_images.max_source_bytes!r},",
+                f"    max_pixels={resolved_images.max_pixels!r},",
+                f"    unoptimized={resolved_images.unoptimized!r},",
+                "    remote_patterns=(",
+                *[
+                    f"        RemoteImagePattern("
+                    f"hostname={rp.hostname!r}, protocol={rp.protocol!r}, "
+                    f"port={rp.port!r}, pathname={rp.pathname!r}),"
+                    for rp in resolved_images.remote_patterns
+                ],
+                "    ),",
+                ")",
+                "_IMAGE_RESPONDER = ImageOptimizerResponder(_DEFAULT_IMAGES)",
+                (
+                    f"_IMAGE_MANIFEST = ImageManifest.from_file({image_manifest_path!r})"
+                    if image_manifest_path is not None
+                    else "_IMAGE_MANIFEST = ImageManifest()"
+                ),
+            ]
+        )
+        shetab_ctor_extra_args.append("images=_DEFAULT_IMAGES")
     if resolved_templates is not None:
         rel_dirs = tuple(Path(d).as_posix() for d in resolved_templates.directories)
         rel_compiled = (
@@ -1930,6 +2005,11 @@ def render_compiled_app_source(
                 else None
             )
         )
+        tpl_img_args = (
+            ", images_config=_DEFAULT_IMAGES, image_manifest=_IMAGE_MANIFEST"
+            if resolved_images is not None
+            else ""
+        )
         app_option_lines.extend(
             [
                 "_DEFAULT_TEMPLATES = TemplateConfig(",
@@ -1939,7 +2019,7 @@ def render_compiled_app_source(
                 "    auto_reload=False,",
                 f"    compiled_dir={rel_compiled!r},",
                 ")",
-                "_TEMPLATE_ENGINE = JinjaTemplateEngine(_DEFAULT_TEMPLATES)",
+                f"_TEMPLATE_ENGINE = JinjaTemplateEngine(_DEFAULT_TEMPLATES{tpl_img_args})",
             ]
         )
         shetab_ctor_extra_args.append("templates=_DEFAULT_TEMPLATES")
@@ -2025,6 +2105,14 @@ def render_compiled_app_source(
                 "        )",
                 *(
                     [
+                        "    if await _IMAGE_RESPONDER.try_serve(scope, receive, send):",
+                        "        return",
+                    ]
+                    if resolved_images is not None
+                    else []
+                ),
+                *(
+                    [
                         "    if await _STATIC_RESPONDER.try_serve(scope, receive, send):",
                         "        return",
                     ]
@@ -2107,6 +2195,14 @@ def render_compiled_app_source(
                 "            )",
                 *(
                     [
+                        "        if await _IMAGE_RESPONDER.try_serve(scope, receive, send):",
+                        "            return",
+                    ]
+                    if resolved_images is not None
+                    else []
+                ),
+                *(
+                    [
                         "        if await _STATIC_RESPONDER.try_serve(scope, receive, send):",
                         "            return",
                     ]
@@ -2183,6 +2279,7 @@ def render_manifest_json(
     templates: Sequence[str] = (),
     react_pages: Sequence[str] = (),
     file_routes: Sequence[dict[str, object]] = (),
+    images: ImageManifest | None = None,
     ssg_pages: Sequence[SSGPageRecord] = (),
 ) -> str:
     """Render deterministic static route and DI manifest JSON using relative paths only."""
@@ -2230,6 +2327,8 @@ def render_manifest_json(
         payload["react_pages"] = list(react_pages)
     if file_routes:
         payload["file_routes"] = list(file_routes)
+    if images is not None and images.entries:
+        payload["images"] = images.to_dict()
     if ssg_pages:
         payload["ssg_pages"] = [
             {
@@ -2256,6 +2355,7 @@ def build_compiled_artifacts(
     react_config: ReactConfig | None = None,
     build_frontend: bool = True,
     frontend_bundler: FrontendBundler | None = None,
+    images_config: ImageConfig | None = None,
     build_ssg: bool = True,
 ) -> BuildArtifactResult:
     """Write compiled_app.py, manifest.json, types.ts, and openapi.json into *output_dir*."""
@@ -2292,6 +2392,21 @@ def build_compiled_artifacts(
             compiled_tpl_path = output_dir / "templates"
             discovered_templates = precompile_templates(resolved_tpl, compiled_tpl_path)
             compiled_tpl_dir_str = compiled_tpl_path.as_posix()
+
+    resolved_images = (
+        images_config
+        or (app_settings.images if app_settings is not None else None)
+        or load_pyproject_images_config()
+    )
+    image_manifest: ImageManifest | None = None
+    image_manifest_path_str: str | None = None
+    if resolved_images is not None:
+        image_manifest = build_image_manifest(resolved_images, output_dir)
+        image_manifest_path_str = (
+            (output_dir / "image-manifest.json").as_posix()
+            if not output_dir.is_absolute()
+            else None
+        )
 
     pyproject_react = load_pyproject_react_config()
     has_react = (
@@ -2367,7 +2482,16 @@ def build_compiled_artifacts(
         discovered_react_pages = tuple(sorted(pages_map.keys()))
         if build_frontend and pages_map:
             bundler = frontend_bundler if frontend_bundler is not None else ViteBundler()
-            bundler.build(resolved_react, output_dir=output_dir, pages=pages_map)
+            if isinstance(bundler, ViteBundler):
+                bundler.build(
+                    resolved_react,
+                    output_dir=output_dir,
+                    pages=pages_map,
+                    images_config=resolved_images,
+                    image_manifest=image_manifest,
+                )
+            else:
+                bundler.build(resolved_react, output_dir=output_dir, pages=pages_map)
 
     ssg_records: tuple[SSGPageRecord, ...] = ()
     if build_ssg and any((r.render_mode or default_mode) == "ssg" for r in routes):
@@ -2389,6 +2513,8 @@ def build_compiled_artifacts(
         templates_config=resolved_tpl,
         compiled_templates_dir=compiled_tpl_dir_str,
         react_config=resolved_react,
+        images_config=resolved_images,
+        image_manifest_path=image_manifest_path_str,
         ssg_pages=ssg_records,
     )
     manifest_source = render_manifest_json(
@@ -2397,6 +2523,7 @@ def build_compiled_artifacts(
         templates=discovered_templates,
         react_pages=discovered_react_pages,
         file_routes=file_routes_payload,
+        images=image_manifest,
         ssg_pages=ssg_records,
     )
     types_source = render_typescript_definitions(registry)
