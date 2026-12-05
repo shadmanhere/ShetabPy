@@ -290,12 +290,20 @@ async def test_default_render_mode_and_custom_engine_extensibility() -> None:
         assert r_json_err.json()["error"]["code"] == "bad_input"
 
     # Unregistered mode fails at compile time.
-    with pytest.raises(ConfigurationError, match="No RenderEngine is registered"):
-        Shetab(routes=[tpl_route], auto_discover=False)
-
-    # Custom engine plugs in cleanly without modifying core.
     from shetabpy import RenderRegistry
 
+    @GET("/explicit-py", render="python")
+    async def explicit_py() -> HTML:
+        return HTML("<p>x</p>")
+
+    with pytest.raises(ConfigurationError, match="No RenderEngine is registered"):
+        Shetab(
+            routes=[explicit_py],
+            render_registry=RenderRegistry(include_defaults=False),
+            auto_discover=False,
+        )
+
+    # Custom engine plugs in cleanly without modifying core.
     custom_registry = RenderRegistry()
     custom_registry.register("template", MockTemplateEngine())
     tpl_app = Shetab(

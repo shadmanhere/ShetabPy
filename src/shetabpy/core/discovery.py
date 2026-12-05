@@ -18,6 +18,7 @@ from shetabpy.di.providers import get_provider_metadata, get_service_metadata
 from shetabpy.exceptions import CompilationError
 from shetabpy.http.security import CORSConfig, SecurityHeadersConfig
 from shetabpy.rendering.static import StaticMount
+from shetabpy.rendering.templates.engine import TemplateConfig
 from shetabpy.rendering.types import RenderingConfig
 from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.router import Router
@@ -61,6 +62,7 @@ class AppBuildSettings:
     max_request_body_bytes: int | None = None
     rendering: RenderingConfig | None = None
     static_mounts: tuple[StaticMount, ...] = ()
+    templates: TemplateConfig | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +155,8 @@ def _extract_app_settings(
         else None
     )
     static_raw = cast("tuple[object, ...]", getattr(app_obj, "static_mounts", ()))
+    templates_raw = getattr(app_obj, "templates_config", None)
+    templates_cfg = templates_raw if isinstance(templates_raw, TemplateConfig) else None
     return AppBuildSettings(
         cors=cors,
         security_headers=security_headers,
@@ -161,6 +165,7 @@ def _extract_app_settings(
         max_request_body_bytes=max_body,
         rendering=rendering,
         static_mounts=tuple(m for m in static_raw if isinstance(m, StaticMount)),
+        templates=templates_cfg,
     )
 
 
@@ -371,3 +376,56 @@ def load_pyproject_scan_config(cwd: Path | None = None) -> tuple[tuple[str, ...]
         )
 
     return (scan, output_dir_raw)
+
+
+def _read_shetab_pyproject_table(cwd: Path | None = None) -> dict[str, object] | None:
+    base_dir = cwd if cwd is not None else Path.cwd()
+    pyproject_path = base_dir / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return None
+    try:
+        parsed = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise CompilationError(f"Failed to parse pyproject.toml: {exc}") from exc
+    tool_raw = parsed.get("tool")
+    if not isinstance(tool_raw, dict):
+        return None
+    shetab_raw = cast("dict[str, object]", tool_raw).get("shetabpy")
+    if not isinstance(shetab_raw, dict):
+        return None
+    return cast("dict[str, object]", shetab_raw)
+
+
+def load_pyproject_templates_config(cwd: Path | None = None) -> TemplateConfig | None:
+    """Load [tool.shetabpy.templates] settings from pyproject.toml if present."""
+    shetab_cfg = _read_shetab_pyproject_table(cwd)
+    if shetab_cfg is None:
+        return None
+    tpl_raw = shetab_cfg.get("templates")
+    if not isinstance(tpl_raw, dict):
+        return None
+    tpl_cfg = cast("dict[str, object]", tpl_raw)
+
+    dirs_raw = tpl_cfg.get("directories", ["templates"])
+    if not isinstance(dirs_raw, list) or not all(
+        isinstance(item, str) for item in cast("list[object]", dirs_raw)
+    ):
+        raise CompilationError(
+            "[tool.shetabpy.templates].directories in pyproject.toml must be a list of strings."
+        )
+    directories = tuple(cast("list[str]", dirs_raw))
+    autoescape = tpl_cfg.get("autoescape", True)
+    strict_undefined = tpl_cfg.get("strict_undefined", False)
+    auto_reload = tpl_cfg.get("auto_reload", None)
+    if not isinstance(autoescape, bool):
+        raise CompilationError("[tool.shetabpy.templates].autoescape must be a boolean.")
+    if not isinstance(strict_undefined, bool):
+        raise CompilationError("[tool.shetabpy.templates].strict_undefined must be a boolean.")
+    if auto_reload is not None and not isinstance(auto_reload, bool):
+        raise CompilationError("[tool.shetabpy.templates].auto_reload must be a boolean.")
+    return TemplateConfig(
+        directories=directories,
+        autoescape=autoescape,
+        strict_undefined=strict_undefined,
+        auto_reload=auto_reload,
+    )

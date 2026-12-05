@@ -45,16 +45,17 @@ def resolve_watch_paths(scan_modules: Sequence[str]) -> tuple[Path, ...]:
     return tuple(sorted(paths))
 
 
-def snapshot_python_files(
+def snapshot_watched_files(
     paths: Sequence[Path],
     *,
+    extensions: frozenset[str] = frozenset({".py"}),
     ignore_dirs: frozenset[str] = DEFAULT_IGNORE_DIRS,
 ) -> dict[Path, tuple[int, int]]:
-    """Collect deterministic `(st_mtime_ns, st_size)` signatures for `*.py` files."""
+    """Collect deterministic `(st_mtime_ns, st_size)` signatures for watched files."""
     snapshot: dict[Path, tuple[int, int]] = {}
     for root in paths:
         if root.is_file():
-            if root.suffix == ".py":
+            if root.suffix.lower() in extensions:
                 try:
                     stat = root.stat()
                     snapshot[root] = (stat.st_mtime_ns, stat.st_size)
@@ -68,15 +69,24 @@ def snapshot_python_files(
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(d for d in dirnames if d not in ignore_dirs)
             for fname in sorted(filenames):
-                if not fname.endswith(".py"):
-                    continue
                 fpath = Path(dirpath) / fname
+                if fpath.suffix.lower() not in extensions:
+                    continue
                 try:
                     stat = fpath.stat()
                 except OSError:
                     continue
                 snapshot[fpath] = (stat.st_mtime_ns, stat.st_size)
     return snapshot
+
+
+def snapshot_python_files(
+    paths: Sequence[Path],
+    *,
+    ignore_dirs: frozenset[str] = DEFAULT_IGNORE_DIRS,
+) -> dict[Path, tuple[int, int]]:
+    """Collect deterministic `(st_mtime_ns, st_size)` signatures for `*.py` files."""
+    return snapshot_watched_files(paths, extensions=frozenset({".py"}), ignore_dirs=ignore_dirs)
 
 
 def rebuild_in_subprocess(scan_modules: Sequence[str], output_dir: Path) -> tuple[bool, str]:
@@ -100,6 +110,8 @@ class DevBuildWatcher:
         output_dir: Path,
         *,
         watch_paths: Sequence[Path] | None = None,
+        extra_watch_paths: Sequence[Path] = (),
+        extra_extensions: frozenset[str] = frozenset(),
         poll_interval: float = 0.4,
         rebuild_fn: Callable[[Sequence[str], Path], tuple[bool, str]] | None = None,
         on_event: Callable[[str], None] | None = None,
@@ -111,16 +123,29 @@ class DevBuildWatcher:
             if watch_paths is not None
             else resolve_watch_paths(self.scan_modules)
         )
+        self.extra_watch_paths: tuple[Path, ...] = tuple(extra_watch_paths)
+        self.extra_extensions: frozenset[str] = extra_extensions
         self.poll_interval: float = poll_interval
         self._rebuild_fn = rebuild_fn or rebuild_in_subprocess
         self._on_event: Callable[[str], None] = on_event or print
-        self._snapshot: dict[Path, tuple[int, int]] = snapshot_python_files(self.watch_paths)
+        self._snapshot: dict[Path, tuple[int, int]] = self._take_snapshot()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
+    def _take_snapshot(self) -> dict[Path, tuple[int, int]]:
+        snap = snapshot_python_files(self.watch_paths)
+        if self.extra_watch_paths and self.extra_extensions:
+            snap.update(
+                snapshot_watched_files(
+                    self.extra_watch_paths,
+                    extensions=self.extra_extensions,
+                )
+            )
+        return snap
+
     def check_once(self) -> bool:
         """Inspect source files once and trigger an AOT rebuild if anything changed."""
-        current = snapshot_python_files(self.watch_paths)
+        current = self._take_snapshot()
         if current == self._snapshot:
             return False
 

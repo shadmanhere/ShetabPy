@@ -91,6 +91,7 @@ from shetabpy.http import (
 )
 from shetabpy.rendering import (
     HTML,
+    JinjaTemplateEngine,
     PythonHTMLRenderer,
     RenderEngine,
     RenderingConfig,
@@ -100,6 +101,8 @@ from shetabpy.rendering import (
     StaticFileResponder,
     StaticMount,
     StreamingHTMLResponse,
+    Template,
+    TemplateConfig,
     escape_html,
     html_format,
     safe_html,
@@ -173,6 +176,7 @@ __all__ = [
     "HealthRegistry",
     "Inject",
     "JSONResponse",
+    "JinjaTemplateEngine",
     "LifecycleError",
     "LifespanScope",
     "LogFormat",
@@ -219,6 +223,8 @@ __all__ = [
     "StaticMount",
     "StreamingHTMLResponse",
     "StreamingResponse",
+    "Template",
+    "TemplateConfig",
     "__version__",
     "auth_middleware",
     "body_size_limit_middleware",

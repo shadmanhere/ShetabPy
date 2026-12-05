@@ -58,6 +58,7 @@ from shetabpy.logging import configure_logging
 from shetabpy.rendering.html import render_html_error_page
 from shetabpy.rendering.registry import RenderRegistry
 from shetabpy.rendering.static import StaticMount
+from shetabpy.rendering.templates.engine import JinjaTemplateEngine, TemplateConfig
 from shetabpy.rendering.types import RenderingConfig
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
@@ -89,6 +90,7 @@ class Shetab:
         rendering: RenderingConfig | None = None,
         render_registry: RenderRegistry | None = None,
         static_mounts: Sequence[StaticMount] | None = None,
+        templates: TemplateConfig | None = None,
         auto_discover: bool = True,
     ) -> None:
         if config is None:
@@ -128,6 +130,7 @@ class Shetab:
             render_registry if render_registry is not None else RenderRegistry(config=rendering)
         )
         self._static_mounts: list[StaticMount] = list(static_mounts or ())
+        self._templates_config: TemplateConfig | None = templates
         self._compiled: CompiledApplication | None = None
         self._req_id_prefix: str = uuid4().hex[:16]
         self._req_counter: itertools.count[int] = itertools.count(1)
@@ -199,6 +202,18 @@ class Shetab:
             config=self.config,
         )
         self.container.graph = di_graph
+        needs_template_engine = (
+            self._templates_config is not None
+            or self._render_registry.default_mode == "template"
+            or any(r.render_mode == "template" for r in registry.routes)
+        )
+        if needs_template_engine and not self._render_registry.has("template"):
+            tpl_cfg = (
+                self._templates_config
+                if self._templates_config is not None
+                else TemplateConfig(auto_reload=not self.config.is_production)
+            )
+            self._render_registry.register("template", JinjaTemplateEngine(tpl_cfg))
         compiled = compile_registry(
             registry,
             container=self.container,
@@ -250,6 +265,11 @@ class Shetab:
     def static_mounts(self) -> tuple[StaticMount, ...]:
         """Return static directory mounts configured on this application."""
         return tuple(self._static_mounts)
+
+    @property
+    def templates_config(self) -> TemplateConfig | None:
+        """Return TemplateConfig configured on this application, if any."""
+        return self._templates_config
 
     def mount_static(
         self,

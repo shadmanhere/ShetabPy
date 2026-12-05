@@ -87,15 +87,15 @@ src/shetabpy/
 
 ---
 
-### Phase 3 — Jinja2 Template Engine & AOT Precompilation
+### Phase 3 — Jinja2 Template Engine & AOT Precompilation *(Completed)*
 
 **Goal:** First-class Jinja2 template rendering with build-time discovery, validation, and precompilation while keeping Jinja2 strictly optional.
 
-- **Packaging & Config (`pyproject.toml`, `src/shetabpy/config.py`, `src/shetabpy/core/discovery.py`):**
+- [x] **Packaging & Config (`pyproject.toml`, `src/shetabpy/config.py`, `src/shetabpy/core/discovery.py`):**
   - Add `templates = ["jinja2>=3.1,<4", "markupsafe>=3.0,<4"]` optional extra in `pyproject.toml`.
   - Add `TemplateConfig` (template directories, autoescape default `True`, strict undefined option, dev reload flag) configured on `Shetab` and `[tool.shetabpy.templates]` in `pyproject.toml`.
   - Raise a clear `ConfigurationError` when `render="template"` or `Template(...)` is used without `shetabpy[templates]` installed.
-- **Template Primitive & Engine (`src/shetabpy/rendering/templates/`):**
+- [x] **Template Primitive & Engine (`src/shetabpy/rendering/templates/`):**
   - `Template(name, context=None, *, status_code=200, headers=None)` response descriptor.
   - `JinjaTemplateEngine`: auto-escaping enabled by default, template inheritance (`extends`), `include`, macros, loops/conditionals, and clear missing-template / syntax error reporting.
   - **Development mode:** `FileSystemLoader` with `auto_reload=True` + extend `src/shetabpy/cli/watcher.py` to watch template directories.
@@ -104,7 +104,7 @@ src/shetabpy/
     2. Statically validate literal `Template("...")` references in route handlers at build time.
     3. Precompile templates via Jinja2 `Environment.compile_templates(...)` into `.shetab/templates/` (loaded via `ModuleLoader` at runtime — zero template parsing during HTTP requests).
     4. Record template inventory in `.shetab/manifest.json` and wire `ModuleLoader` into `.shetab/compiled_app.py`.
-- **Tests:** Interpolation, conditionals, loops, inheritance, includes/macros, auto-escaping XSS protection, missing-template error handling (including HTML error page output), dev reload vs AOT `ModuleLoader`, and verification that Python-only apps never import `jinja2`.
+- [x] **Tests:** Interpolation, conditionals, loops, inheritance, includes/macros, auto-escaping XSS protection, missing-template error handling (including HTML error page output), dev reload vs AOT `ModuleLoader`, and verification that Python-only apps never import `jinja2`.
 
 ---
 

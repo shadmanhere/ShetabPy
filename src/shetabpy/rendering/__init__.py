@@ -19,6 +19,11 @@ from shetabpy.rendering.static import (
     guess_content_type,
     serve_static_file,
 )
+from shetabpy.rendering.templates import (
+    JinjaTemplateEngine,
+    Template,
+    TemplateConfig,
+)
 from shetabpy.rendering.types import (
     HTML_RENDER_MODES,
     VALID_RENDER_MODES,
@@ -32,6 +37,7 @@ __all__ = [
     "HTML",
     "HTML_RENDER_MODES",
     "VALID_RENDER_MODES",
+    "JinjaTemplateEngine",
     "PythonHTMLRenderer",
     "RenderEngine",
     "RenderMode",
@@ -42,6 +48,8 @@ __all__ = [
     "StaticFileResponder",
     "StaticMount",
     "StreamingHTMLResponse",
+    "Template",
+    "TemplateConfig",
     "dispatch_python_html_result",
     "escape_html",
     "guess_content_type",

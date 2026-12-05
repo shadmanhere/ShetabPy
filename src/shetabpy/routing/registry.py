@@ -18,6 +18,7 @@ from shetabpy.http.params import Cookie, Form, Header
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
 from shetabpy.rendering.html import SafeHTML
+from shetabpy.rendering.templates.engine import Template
 from shetabpy.rendering.types import RenderResult
 from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.matching import (
@@ -88,6 +89,17 @@ def _is_python_html_return_type(annotation: object) -> bool:
     if origin in (Union, UnionType):
         args = get_args(unwrapped)
         return bool(args) and all(_is_python_html_return_type(arg) for arg in args)
+    return False
+
+
+def _is_template_return_type(annotation: object) -> bool:
+    unwrapped = _unwrap_annotated(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, (Response, Template)):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and all(_is_template_return_type(arg) for arg in args)
     return False
 
 
@@ -412,6 +424,17 @@ def build_route_definition(
         raise RouteValidationError(
             f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
             f"uses render='python' and must return HTML, SafeHTML, or Response, "
+            f"got {return_annotation!r}."
+        )
+    if (
+        metadata.render == "template"
+        and return_annotation is not inspect.Signature.empty
+        and unwrapped_return is not object
+        and not _is_template_return_type(return_annotation)
+    ):
+        raise RouteValidationError(
+            f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
+            f"uses render='template' and must return Template or Response, "
             f"got {return_annotation!r}."
         )
 

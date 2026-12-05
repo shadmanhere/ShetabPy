@@ -29,6 +29,7 @@ from shetabpy.core.discovery import (
     AppBuildSettings,
     DiscoveryResult,
     discover_from_modules,
+    load_pyproject_templates_config,
 )
 from shetabpy.core.metadata import (
     HTML_RENDER_MODES,
@@ -47,6 +48,11 @@ from shetabpy.http.response import Response
 from shetabpy.rendering.html import SafeHTML, dispatch_python_html_result
 from shetabpy.rendering.registry import RenderRegistry
 from shetabpy.rendering.static import StaticFileResponder, StaticMount
+from shetabpy.rendering.templates.compiler import (
+    precompile_templates,
+    validate_template_references,
+)
+from shetabpy.rendering.templates.engine import TemplateConfig
 from shetabpy.rendering.types import RenderEngine, RenderResult
 from shetabpy.routing.matching import RouteMatcher
 from shetabpy.routing.registry import RouteRegistry
@@ -1039,6 +1045,8 @@ def render_compiled_app_source(
     di_graph: DependencyGraph | None = None,
     max_body_bytes: int = 1_048_576,
     app_settings: AppBuildSettings | None = None,
+    templates_config: TemplateConfig | None = None,
+    compiled_templates_dir: str | None = None,
 ) -> str:
     """Generate deterministic Python source code for pre-wired AOT request dispatch."""
     routes = registry.freeze()
@@ -1052,11 +1060,10 @@ def render_compiled_app_source(
         eff_mode = (
             route_def.render_mode if route_def.render_mode is not None else default_render_mode
         )
-        if eff_mode in ("template", "react", "ssg"):
+        if eff_mode in ("react", "ssg"):
             raise ConfigurationError(
                 f"AOT compilation for route {route_def.method} {route_def.normalized_path!r} "
-                f"with render={eff_mode!r} is not supported yet; "
-                "support is scheduled for Phases 3-5."
+                f"with render={eff_mode!r} is not supported yet."
             )
         effective_modes.append(eff_mode)
 
@@ -1077,6 +1084,29 @@ def render_compiled_app_source(
                     "for portable AOT builds."
                 )
     has_rendering_config = default_render_mode is not None
+    has_template_routes = any(mode == "template" for mode in effective_modes)
+    resolved_templates: TemplateConfig | None = None
+    if (
+        has_template_routes
+        or templates_config is not None
+        or (app_settings is not None and app_settings.templates is not None)
+    ):
+        resolved_templates = (
+            templates_config
+            or (app_settings.templates if app_settings is not None else None)
+            or load_pyproject_templates_config()
+            or TemplateConfig()
+        )
+        for tpl_dir in resolved_templates.directories:
+            if Path(tpl_dir).is_absolute():
+                raise ConfigurationError(
+                    f"Template directory {tpl_dir!r} must be a project-relative path "
+                    "for portable AOT builds."
+                )
+        if compiled_templates_dir is not None and Path(compiled_templates_dir).is_absolute():
+            raise ConfigurationError(
+                f"Compiled template directory {compiled_templates_dir!r} must be relative."
+            )
     needs_send_html_bytes = any(
         effective_modes[idx] == "python" and _is_safe_html_type(r.return_annotation)
         for idx, r in enumerate(routes)
@@ -1138,6 +1168,10 @@ def render_compiled_app_source(
         lines.append("from shetabpy.rendering.types import RenderingConfig")
     if has_static_mounts:
         lines.append("from shetabpy.rendering.static import StaticFileResponder, StaticMount")
+    if resolved_templates is not None:
+        lines.append(
+            "from shetabpy.rendering.templates.engine import JinjaTemplateEngine, TemplateConfig"
+        )
     if has_middlewares:
         lines.append("from shetabpy.http.middleware import Middleware")
     if has_cors or has_sec_headers:
@@ -1201,6 +1235,8 @@ def render_compiled_app_source(
     for idx, route_def in enumerate(routes):
         effective_mode = effective_modes[idx]
         is_python_html_route = effective_mode == "python"
+        is_template_route = effective_mode == "template"
+        is_html_mode_route = effective_mode in HTML_RENDER_MODES
         route_sets_render_ctx = (effective_mode in HTML_RENDER_MODES) or (
             effective_mode == "json" and default_render_mode in HTML_RENDER_MODES
         )
@@ -1261,7 +1297,7 @@ def render_compiled_app_source(
         returns_safe_html = _is_safe_html_type(route_def.return_annotation)
         returns_render = _is_render_return_type(route_def.return_annotation)
         resp_adapter_name: str | None = None
-        if not is_python_html_route and not returns_render:
+        if not is_html_mode_route and not returns_render:
             resp_adapter_name = f"_RESP_ADAPTER_{idx}"
             if (
                 route_def.return_annotation is not inspect.Signature.empty
@@ -1502,6 +1538,12 @@ def render_compiled_app_source(
                         f"{indent}await dispatch_python_html_result("
                         f"_result, scope, receive, send, {route_def.status_code})"
                     )
+            elif is_template_route:
+                handler_lines.append(
+                    f"{indent}await _TEMPLATE_ENGINE.render("
+                    f"_result, scope=scope, receive=receive, send=send, "
+                    f"status_code={route_def.status_code})"
+                )
             elif returns_response or resp_adapter_name is None:
                 handler_lines.append(
                     f"{indent}await cast('Response', _result)(scope, receive, send)"
@@ -1558,6 +1600,15 @@ def render_compiled_app_source(
                             "",
                         ]
                     )
+            elif is_template_route:
+                handler_lines.extend(
+                    [
+                        f"{indent}await _TEMPLATE_ENGINE.render("
+                        f"_result, scope=scope, receive=receive, send=send, "
+                        f"status_code={route_def.status_code})",
+                        "",
+                    ]
+                )
             elif returns_response or resp_adapter_name is None:
                 handler_lines.extend(
                     [
@@ -1655,6 +1706,30 @@ def render_compiled_app_source(
         app_option_lines.append(")")
         app_option_lines.append("_STATIC_RESPONDER = StaticFileResponder(_DEFAULT_STATIC_MOUNTS)")
         shetab_ctor_extra_args.append("static_mounts=_DEFAULT_STATIC_MOUNTS")
+    if resolved_templates is not None:
+        rel_dirs = tuple(Path(d).as_posix() for d in resolved_templates.directories)
+        rel_compiled = (
+            Path(compiled_templates_dir).as_posix()
+            if compiled_templates_dir is not None
+            else (
+                Path(resolved_templates.compiled_dir).as_posix()
+                if resolved_templates.compiled_dir is not None
+                else None
+            )
+        )
+        app_option_lines.extend(
+            [
+                "_DEFAULT_TEMPLATES = TemplateConfig(",
+                f"    directories={rel_dirs!r},",
+                f"    autoescape={resolved_templates.autoescape!r},",
+                f"    strict_undefined={resolved_templates.strict_undefined!r},",
+                "    auto_reload=False,",
+                f"    compiled_dir={rel_compiled!r},",
+                ")",
+                "_TEMPLATE_ENGINE = JinjaTemplateEngine(_DEFAULT_TEMPLATES)",
+            ]
+        )
+        shetab_ctor_extra_args.append("templates=_DEFAULT_TEMPLATES")
 
     lines.extend(imports.render_imports())
     lines.append("")
@@ -1843,6 +1918,7 @@ def render_manifest_json(
     registry: RouteRegistry,
     *,
     di_graph: DependencyGraph | None = None,
+    templates: Sequence[str] = (),
 ) -> str:
     """Render deterministic static route and DI manifest JSON using relative paths only."""
     routes = registry.freeze()
@@ -1859,7 +1935,7 @@ def render_manifest_json(
                 }
             )
 
-    payload = {
+    payload: dict[str, object] = {
         "schema_version": 2,
         "route_count": len(routes),
         "provider_count": len(providers_payload),
@@ -1883,6 +1959,8 @@ def render_manifest_json(
         ],
         "providers": providers_payload,
     }
+    if templates:
+        payload["templates"] = list(templates)
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -1893,6 +1971,8 @@ def build_compiled_artifacts(
     di_graph: DependencyGraph | None = None,
     max_body_bytes: int = 1_048_576,
     app_settings: AppBuildSettings | None = None,
+    templates_config: TemplateConfig | None = None,
+    compile_templates_aot: bool = True,
 ) -> BuildArtifactResult:
     """Write compiled_app.py, manifest.json, types.ts, and openapi.json into *output_dir*."""
     routes = registry.freeze()
@@ -1902,13 +1982,45 @@ def build_compiled_artifacts(
     types_path = output_dir / "types.ts"
     openapi_path = output_dir / "openapi.json"
 
+    default_mode = (
+        app_settings.rendering.default_mode
+        if app_settings is not None and app_settings.rendering is not None
+        else None
+    )
+    has_templates = (
+        any((r.render_mode or default_mode) == "template" for r in routes)
+        or templates_config is not None
+        or (app_settings is not None and app_settings.templates is not None)
+    )
+    resolved_tpl: TemplateConfig | None = None
+    discovered_templates: tuple[str, ...] = ()
+    compiled_tpl_dir_str: str | None = None
+    if has_templates:
+        resolved_tpl = (
+            templates_config
+            or (app_settings.templates if app_settings is not None else None)
+            or load_pyproject_templates_config()
+            or TemplateConfig()
+        )
+        discovered_templates = validate_template_references(routes, resolved_tpl)
+        if compile_templates_aot:
+            compiled_tpl_path = output_dir / "templates"
+            discovered_templates = precompile_templates(resolved_tpl, compiled_tpl_path)
+            compiled_tpl_dir_str = compiled_tpl_path.as_posix()
+
     compiled_source = render_compiled_app_source(
         registry,
         di_graph=di_graph,
         max_body_bytes=max_body_bytes,
         app_settings=app_settings,
+        templates_config=resolved_tpl,
+        compiled_templates_dir=compiled_tpl_dir_str,
     )
-    manifest_source = render_manifest_json(registry, di_graph=di_graph)
+    manifest_source = render_manifest_json(
+        registry,
+        di_graph=di_graph,
+        templates=discovered_templates,
+    )
     types_source = render_typescript_definitions(registry)
     openapi_source = render_openapi_json(registry)
 
