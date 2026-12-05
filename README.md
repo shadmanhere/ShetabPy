@@ -6,8 +6,8 @@ ShetabPy is an open-source Python framework by Desi Script, inspired by the deve
 
 **Do more at build time. Keep runtime lean. Scale without rewriting.**
 
-> **Status: v0.1 Backend & Runtime Foundation Implemented (Phases 1–7)**
-> Core ASGI 3.0 engine, AOT route & DI compilation (`shetabpy build`), dev watcher (`shetabpy dev`), strict middleware & security defaults, SQLAlchemy async + Alembic integration, TypeScript & OpenAPI 3.1 contract generation, and persistent/ephemeral deployment adapters are implemented and tested. Full-stack React SSR/SSG/ISR and WebSockets remain on the post-foundation roadmap (see [Roadmap](#roadmap)).
+> **Status: v0.1 Runtime, AOT Compiler & Multi-Mode Rendering Implemented**
+> Core ASGI 3.0 engine, AOT route & DI compilation (`shetabpy build`), dev watcher (`shetabpy dev`), strict middleware & security defaults, SQLAlchemy async + Alembic integration, TypeScript & OpenAPI 3.1 contract generation, persistent/ephemeral deployment adapters, and **Multi-Mode Rendering** (Native Python HTML, Precompiled Jinja2 Templates, React SSR + Vite Hydration, and Static Site Generation) are implemented and tested (see [docs/rendering.md](docs/rendering.md) and [Roadmap](#roadmap)).
 
 ---
 
@@ -29,7 +29,14 @@ ShetabPy is an open-source Python framework by Desi Script, inspired by the deve
 - **Async Database & Migrations (Optional `[db]` Extra):**
   - Explicit `DatabaseConfig`, `SQLAlchemyDatabase` engine/session lifecycle with `NullPool` support for ephemeral/SQLite workloads, `create_sqlalchemy_providers`, `transaction()` savepoint context manager, and programmatic Alembic helpers.
 - **TypeScript & Static OpenAPI 3.1 Generation:**
-  - Generates TypeScript interfaces, enums, union/literal types, and typed `ApiRoutes` contracts plus static OpenAPI 3.1 JSON at build time with no runtime endpoint overhead.
+  - Generates TypeScript interfaces, enums, union/literal types, and typed `ApiRoutes` contracts plus static OpenAPI 3.1 JSON (including `text/html` route schemas) at build time with no runtime endpoint overhead.
+- **Unified Multi-Mode Rendering ([Guide](docs/rendering.md)):**
+  - Choose `render="json" | "python" | "template" | "react" | "ssg"` per route inside a single `Shetab` application sharing DI, middleware, auth, security headers, and async SQLAlchemy sessions, with automatic content-aware HTML error pages and `HEAD` / `StaticMount` support.
+  - **Native Python HTML (`render="python"`):** `HTML`, `SafeHTML`, `safe_html`, `escape_html`, `html_format`, and `StreamingHTMLResponse` with zero template or Node.js overhead.
+  - **Jinja2 Templates (`render="template"`, optional `[templates]` extra):** Dev-mode `auto_reload` and AOT precompilation into `.shetab/templates/` (`jinja2.ModuleLoader`).
+  - **React SSR, React Router DOM & File-Based Routing (`render="react"`):** Dual Vite client + SSR bundling, safe `<script id="__shetab_props__">` JSON hydration, Next.js Pages Router conventions (`index`, `[slug]`, `[...slug]`, `[[...slug]]`, `_layout.tsx`, `404.tsx`) via React Router DOM, React Error Boundaries, and persistent isolated `NodeSSRPool` workers.
+  - **Next.js-Style Image Optimization (`[images]` extra):** `/_shetab/image` Pillow endpoint with `Accept` AVIF/WebP negotiation, disk caching, single-flight concurrency, SSRF/SVG guards, React `<Image />` (`shetabpy/image`), and Python/Jinja2 `image_tag` helpers.
+  - **Static Site Generation (`render="ssg"`):** Build-time pre-rendering across static and DI-injected `static_paths` (`shetabpy build --ssg`), served via O(1) static dispatch at runtime.
 - **Dual Execution Model (`Persistent` & `Ephemeral`):**
   - Run the exact same compiled artifact under multi-worker Uvicorn (`shetabpy start --workers 2`) with `/healthz` & `/readyz` probes and graceful request draining (`ShutdownController`), or inside cold-start serverless handlers (`EphemeralAdapter`).
 
@@ -191,6 +198,7 @@ See the runnable examples included in the repository:
 | [examples/di_app.py](examples/di_app.py) | `APPLICATION`, `REQUEST`, and `TRANSIENT` DI with generator teardown |
 | [examples/http_security_app.py](examples/http_security_app.py) | `Request`, `Header`, `Cookie`, `Form`, `StreamingResponse`, CORS & security headers |
 | [examples/database_app.py](examples/database_app.py) | Async SQLAlchemy + `transaction()` + DI integration |
+| [examples/multi_mode_app/app.py](examples/multi_mode_app/app.py) | Combined Python HTML, Jinja2, SSG, React SSR + Router + `<Image />`, `/_shetab/image`, and JSON API |
 | [examples/production_app.py](examples/production_app.py) | `HealthRegistry` (`/healthz`, `/readyz`), `ShutdownController`, JSON logs, DI |
 | [examples/docker/Dockerfile](examples/docker/Dockerfile) | Multi-stage `uv` container building `.shetab/compiled_app.py` |
 | [examples/docker/docker-compose.yml](examples/docker/docker-compose.yml) | Containerized 2-worker production compose configuration |
@@ -215,10 +223,10 @@ output_dir = ".shetab"
 | `shetabpy skills status` | Check installed AI skill version vs. current ShetabPy version |
 | `shetabpy skills update [--check] [--force]` | Install or upgrade versioned AI skills in `.agents/skills/` |
 | `shetabpy check --scan <mod>` | Validate routes, signatures, conflicts, and the DI graph without writing files |
-| `shetabpy routes --scan <mod> [--json]` | Display discovered routes and handler targets |
+| `shetabpy routes --scan <mod> [--json]` | Display discovered routes, render modes, and handler targets |
 | `shetabpy generate types --scan <mod>` | Emit `.shetab/types.ts` and `.shetab/openapi.json` |
-| `shetabpy build --scan <mod>` | Emit `.shetab/compiled_app.py`, `manifest.json`, `types.ts`, and `openapi.json` |
-| `shetabpy dev --scan <mod>` | Watch source `.py` files, rebuild AOT artifacts on change, and reload Uvicorn |
+| `shetabpy build --scan <mod> [--no-ssg]` | Emit `.shetab/compiled_app.py`, `manifest.json`, precompiled templates, Vite SSR/client assets, SSG HTML, `types.ts`, and `openapi.json` |
+| `shetabpy dev --scan <mod>` | Watch source `.py` and template files, rebuild AOT artifacts on change, and reload Uvicorn |
 | `shetabpy start [--workers N]` | Serve `.shetab/compiled_app.py` (persistent Uvicorn workers or `--mode ephemeral`) |
 
 ---
@@ -262,6 +270,8 @@ Measured results (`2000` iterations + `150` warmup per scenario, Python 3.14.6 o
 | `GET /di` | `fastapi` | 13,527.4 | 71.3 | 80.1 | 123.1 |
 
 > *Note:* In-process ASGI benchmarks isolate pure framework routing, DI resolution, request/response handling, and Pydantic validation overhead. End-to-end network throughput also depends on HTTP server parsing, TLS, network latency, and downstream database I/O.
+
+For multi-mode HTML/SSR/SSG rendering measurements (`JSON`, `Native Python HTML`, `Precompiled Jinja2`, `Static SSG HTML`, and `React SSR`), run [`benchmarks/bench_rendering.py`](benchmarks/bench_rendering.py) (`uv run python benchmarks/bench_rendering.py --iterations 500`) — see [docs/rendering.md](docs/rendering.md#9-benchmarks) for the recorded table.
 
 ---
 
@@ -311,16 +321,17 @@ See [docs/architecture-assessment.md](docs/architecture-assessment.md) for archi
 
 ## Roadmap
 
-**Implemented (v0.1 Foundation):**
+**Implemented:**
 - Core ASGI 3.0 runtime, lifecycle hooks, structured logging with secret redaction
 - Two-tier O(1) + radix routing & AST-filtered AOT compiler (`shetabpy build`, `dev`, `start`, `new`)
 - Compile-time DI validation & AOT DI graph inlining
 - CORS, security headers, streaming body limits, auth hooks
 - SQLAlchemy async + Alembic integration
 - TypeScript definitions & static OpenAPI 3.1 schema generation
+- Unified Multi-Mode Rendering: Native Python HTML (`SafeHTML`), Jinja2 AOT templates (`ModuleLoader`), React SSR + Vite client hydration (`NodeSSRPool`), React Router DOM + Next.js Pages file-based routing, Next.js-style image optimization (`/_shetab/image` + `<Image />`), Static Site Generation (`render="ssg"`), `StaticMount`, and HTML error pages ([docs/rendering.md](docs/rendering.md))
 
-**Planned (Post-Foundation):**
-- Full-stack React integration (SSR, SSG, ISR, client-side hydration)
+**Planned:**
+- Incremental Static Regeneration (ISR) / on-demand SSG revalidation
 - WebSocket & Server-Sent Events routing primitives
 - Dedicated CGI / cloud-provider serverless wrapper packages
 

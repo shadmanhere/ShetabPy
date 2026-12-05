@@ -23,11 +23,14 @@ from shetabpy.cli.watcher import DevBuildWatcher
 from shetabpy.config import ShetabConfig
 from shetabpy.core.compiler import (
     build_application_bundle,
-    build_application_components,
     build_compiled_artifacts,
     build_registry,
 )
-from shetabpy.core.discovery import load_pyproject_scan_config
+from shetabpy.core.discovery import (
+    load_pyproject_react_config,
+    load_pyproject_scan_config,
+    load_pyproject_templates_config,
+)
 from shetabpy.core.metadata import RouteDefinition
 from shetabpy.deployment.adapters import (
     PersistentWorkerAdapter,
@@ -35,6 +38,13 @@ from shetabpy.deployment.adapters import (
     load_compiled_app_from_path,
 )
 from shetabpy.exceptions import ShetabError
+from shetabpy.rendering.react.bundler import FRONTEND_EXTENSIONS, validate_react_references
+from shetabpy.rendering.react.types import ReactConfig
+from shetabpy.rendering.templates.compiler import (
+    TEMPLATE_EXTENSIONS,
+    validate_template_references,
+)
+from shetabpy.rendering.templates.engine import TemplateConfig
 from shetabpy.typescript import render_openapi_json, render_typescript_definitions
 
 
@@ -67,7 +77,7 @@ def _format_routes_table(routes: tuple[RouteDefinition, ...]) -> str:
     if not routes:
         return "No routes registered."
 
-    headers = ("METHOD", "PATH", "NAME", "STATUS", "MODE", "HANDLER")
+    headers = ("METHOD", "PATH", "NAME", "STATUS", "MODE", "RENDER", "HANDLER")
     rows = [
         (
             r.method,
@@ -75,6 +85,7 @@ def _format_routes_table(routes: tuple[RouteDefinition, ...]) -> str:
             r.name,
             str(r.status_code),
             "async" if r.is_async else "sync",
+            r.render_mode or "json",
             f"{r.handler_module}:{r.handler_qualname}",
         )
         for r in routes
@@ -105,15 +116,18 @@ def _cmd_build(args: argparse.Namespace) -> int:
         and bundle.app_settings.max_request_body_bytes is not None
         else config.max_request_body_bytes
     )
+    build_ssg = bool(getattr(args, "ssg", True))
     result = build_compiled_artifacts(
         bundle.registry,
         output_dir=output_dir,
         di_graph=bundle.di_graph,
         max_body_bytes=max_body,
         app_settings=bundle.app_settings,
+        build_ssg=build_ssg,
     )
+    ssg_suffix = f", {result.ssg_count} static page(s)" if result.ssg_count else ""
     print(
-        f"Built {result.route_count} route(s): "
+        f"Built {result.route_count} route(s){ssg_suffix}: "
         f"{result.compiled_app_path.as_posix()}, "
         f"{result.manifest_path.as_posix()}, "
         f"{result.types_path.as_posix()}, "
@@ -127,10 +141,36 @@ def _cmd_check(args: argparse.Namespace) -> int:
     scan_arg: list[str] | None = getattr(args, "scan", None)
     scan_modules, _ = _resolve_scan_and_output(scan_arg)
 
-    registry, di_graph = build_application_components(scan=scan_modules)
+    bundle = build_application_bundle(scan=scan_modules)
+    default_mode = (
+        bundle.app_settings.rendering.default_mode
+        if bundle.app_settings is not None and bundle.app_settings.rendering is not None
+        else None
+    )
+    if any((r.render_mode or default_mode) == "template" for r in bundle.registry.routes) or (
+        bundle.app_settings is not None and bundle.app_settings.templates is not None
+    ):
+        tpl_cfg = (
+            (bundle.app_settings.templates if bundle.app_settings is not None else None)
+            or load_pyproject_templates_config()
+            or TemplateConfig()
+        )
+        validate_template_references(bundle.registry.routes, tpl_cfg)
+    if (
+        any((r.render_mode or default_mode) == "react" for r in bundle.registry.routes)
+        or (bundle.app_settings is not None and bundle.app_settings.react is not None)
+        or load_pyproject_react_config() is not None
+    ):
+        react_cfg = (
+            (bundle.app_settings.react if bundle.app_settings is not None else None)
+            or load_pyproject_react_config()
+            or ReactConfig()
+        )
+        validate_react_references(bundle.registry.routes, react_cfg)
     print(
-        f"Check passed: {len(registry.routes)} route(s) and "
-        f"{len(di_graph.providers)} provider(s) validated across {len(scan_modules)} target(s)."
+        f"Check passed: {len(bundle.registry.routes)} route(s) and "
+        f"{len(bundle.di_graph.providers)} provider(s) validated across "
+        f"{len(scan_modules)} target(s)."
     )
     return 0
 
@@ -141,7 +181,8 @@ def _cmd_routes(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     scan_modules, _ = _resolve_scan_and_output(scan_arg)
 
-    registry = build_registry(scan=scan_modules)
+    bundle = build_application_bundle(scan=scan_modules)
+    registry = bundle.registry
     if as_json:
         payload = [
             {
@@ -150,6 +191,7 @@ def _cmd_routes(args: argparse.Namespace) -> int:
                 "name": r.name,
                 "status_code": r.status_code,
                 "async": r.is_async,
+                "render_mode": r.render_mode or "json",
                 "tags": list(r.tags),
                 "handler": f"{r.handler_module}:{r.handler_qualname}",
             }
@@ -230,6 +272,27 @@ def _cmd_dev(args: argparse.Namespace) -> int:
     )
     os.environ["SHETAB_COMPILED_APP"] = result.compiled_app_path.as_posix()
     if reload_enabled:
+        tpl_cfg = (
+            bundle.app_settings.templates if bundle.app_settings is not None else None
+        ) or load_pyproject_templates_config()
+        react_cfg = (
+            bundle.app_settings.react if bundle.app_settings is not None else None
+        ) or load_pyproject_react_config()
+        extra_paths_list: list[Path] = []
+        extra_exts: set[str] = set()
+        if tpl_cfg is not None:
+            for d in tpl_cfg.directories:
+                p = Path(d).resolve()
+                if p.exists():
+                    extra_paths_list.append(p)
+            if extra_paths_list:
+                extra_exts.update(TEMPLATE_EXTENSIONS)
+        if react_cfg is not None:
+            fe_path = Path(react_cfg.frontend_dir).resolve()
+            if fe_path.exists():
+                extra_paths_list.append(fe_path)
+                extra_exts.update(FRONTEND_EXTENSIONS)
+        extra_paths = tuple(extra_paths_list)
         watch_profile = RuntimeProfile(
             mode="persistent",
             host=host,
@@ -238,7 +301,12 @@ def _cmd_dev(args: argparse.Namespace) -> int:
             reload=True,
             reload_dirs=(output_dir.as_posix(),),
         )
-        with DevBuildWatcher(scan_modules, output_dir):
+        with DevBuildWatcher(
+            scan_modules,
+            output_dir,
+            extra_watch_paths=extra_paths,
+            extra_extensions=frozenset(extra_exts),
+        ):
             PersistentWorkerAdapter.run(
                 "shetabpy.deployment.adapters:load_compiled_app_from_env",
                 watch_profile,
@@ -677,6 +745,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         default=None,
         help="Relative output directory for AOT build artifacts (default: .shetab).",
+    )
+    build_parser_cmd.add_argument(
+        "--ssg",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Pre-render static SSG routes into <output>/static during build.",
     )
     build_parser_cmd.set_defaults(func=_cmd_build)
 

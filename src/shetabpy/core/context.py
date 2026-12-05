@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 
+from shetabpy.core.metadata import RenderMode
+
 
 class AppState:
     """Instance-scoped key-value store for application-level resources."""
@@ -85,3 +87,24 @@ def request_context_scope(context: RequestContext) -> Generator[RequestContext]:
         yield context
     finally:
         _current_request_context.reset(token)
+
+
+_current_render_mode: ContextVar[RenderMode | None] = ContextVar(
+    "shetab_render_mode",
+    default=None,
+)
+
+
+def get_active_render_mode() -> RenderMode | None:
+    """Return the active RenderMode for the current HTTP request task, if any."""
+    return _current_render_mode.get()
+
+
+def set_active_render_mode(mode: RenderMode | None) -> Token[RenderMode | None]:
+    """Bind *mode* to the current async task and return the reset token."""
+    return _current_render_mode.set(mode)
+
+
+def reset_active_render_mode(token: Token[RenderMode | None]) -> None:
+    """Restore the previous RenderMode using *token*."""
+    _current_render_mode.reset(token)

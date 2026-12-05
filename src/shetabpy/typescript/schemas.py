@@ -4,18 +4,59 @@ from __future__ import annotations
 
 import inspect
 import json
-from types import NoneType
-from typing import cast
+from types import NoneType, UnionType
+from typing import Annotated, Union, cast, get_args, get_origin
 
 from pydantic import TypeAdapter
 
-from shetabpy.core.metadata import ParamSpec, RouteDefinition
-from shetabpy.http.response import Response
+from shetabpy.core.metadata import HTML_RENDER_MODES, ParamSpec, RouteDefinition
+from shetabpy.http.response import HTMLResponse, Response
+from shetabpy.rendering.html import SafeHTML
+from shetabpy.rendering.types import RenderResult
 from shetabpy.routing.registry import RouteRegistry
 
 
+def _unwrap_annotated(annotation: object) -> object:
+    current = annotation
+    while get_origin(current) is Annotated:
+        args = get_args(current)
+        if not args:
+            break
+        current = args[0]
+    return current
+
+
 def _is_response_type(annotation: object) -> bool:
-    return isinstance(annotation, type) and issubclass(annotation, Response)
+    unwrapped = _unwrap_annotated(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, Response):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and all(_is_response_type(arg) for arg in args)
+    return False
+
+
+def _is_html_return(annotation: object) -> bool:
+    unwrapped = _unwrap_annotated(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, (HTMLResponse, SafeHTML)):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and any(_is_html_return(arg) for arg in args)
+    return False
+
+
+def _is_render_type(annotation: object) -> bool:
+    unwrapped = _unwrap_annotated(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, (Response, SafeHTML, RenderResult)):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and all(_is_render_type(arg) for arg in args)
+    return False
 
 
 def _lift_defs(
@@ -139,14 +180,30 @@ def generate_openapi_schema(
 
         responses: dict[str, object] = {}
         status_key = str(route_def.status_code)
-        if (
+        if route_def.render_mode in HTML_RENDER_MODES or _is_html_return(
+            route_def.return_annotation
+        ):
+            responses[status_key] = {
+                "description": "HTML Response",
+                "content": {
+                    "text/html": {"schema": {"type": "string"}},
+                },
+            }
+        elif (
             route_def.return_annotation is inspect.Signature.empty
             or route_def.return_annotation is NoneType
         ):
             responses[status_key] = {"description": "Successful Response"}
         elif _is_response_type(route_def.return_annotation):
-            resp_cls = cast("type[Response]", route_def.return_annotation)
-            responses[status_key] = {"description": f"{resp_cls.__name__} Response"}
+            unwrapped_ret = _unwrap_annotated(route_def.return_annotation)
+            desc = (
+                f"{unwrapped_ret.__name__} Response"
+                if isinstance(unwrapped_ret, type)
+                else "HTTP Response"
+            )
+            responses[status_key] = {"description": desc}
+        elif _is_render_type(route_def.return_annotation):
+            responses[status_key] = {"description": "Rendered Response"}
         else:
             resp_schema = _schema_for_annotation(
                 route_def.return_annotation,

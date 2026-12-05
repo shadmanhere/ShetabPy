@@ -10,6 +10,7 @@ from shetabpy.core.metadata import (
 from shetabpy.routing.decorators import (
     DELETE,
     GET,
+    HEAD,
     PATCH,
     POST,
     PUT,
@@ -34,6 +35,7 @@ from shetabpy.routing.router import Router, RouterEntry
 __all__ = [
     "DELETE",
     "GET",
+    "HEAD",
     "PATCH",
     "POST",
     "PUT",

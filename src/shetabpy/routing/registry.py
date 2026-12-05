@@ -11,12 +11,16 @@ from uuid import UUID
 
 from pydantic import BaseModel, TypeAdapter
 
-from shetabpy.core.metadata import ParamSpec, RouteDefinition, RouteMetadata
+from shetabpy.core.metadata import HTML_RENDER_MODES, ParamSpec, RouteDefinition, RouteMetadata
 from shetabpy.di.scopes import extract_inject_type
 from shetabpy.exceptions import DuplicateRouteError, RouteValidationError
 from shetabpy.http.params import Cookie, Form, Header
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
+from shetabpy.rendering.html import SafeHTML
+from shetabpy.rendering.react.types import React
+from shetabpy.rendering.templates.engine import Template
+from shetabpy.rendering.types import RenderResult
 from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.matching import (
     RouteMatcher,
@@ -68,7 +72,58 @@ def _is_body_model(annotation: object) -> bool:
 
 
 def _is_response_type(annotation: object) -> bool:
-    return isinstance(annotation, type) and issubclass(annotation, Response)
+    unwrapped = _unwrap_annotated(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, Response):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and all(_is_response_type(arg) for arg in args)
+    return False
+
+
+def _is_python_html_return_type(annotation: object) -> bool:
+    unwrapped = _unwrap_annotated(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, (Response, SafeHTML)):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and all(_is_python_html_return_type(arg) for arg in args)
+    return False
+
+
+def _is_template_return_type(annotation: object) -> bool:
+    unwrapped = _unwrap_annotated(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, (Response, Template)):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and all(_is_template_return_type(arg) for arg in args)
+    return False
+
+
+def _is_react_return_type(annotation: object) -> bool:
+    unwrapped = _unwrap_annotated(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, (Response, React)):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and all(_is_react_return_type(arg) for arg in args)
+    return False
+
+
+def _is_render_return_type(annotation: object) -> bool:
+    unwrapped = _unwrap_annotated(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, (Response, SafeHTML, RenderResult)):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and all(_is_render_return_type(arg) for arg in args)
+    return False
 
 
 def _extract_http_marker(annotation: object) -> tuple[Header | Cookie | Form | None, object]:
@@ -299,7 +354,7 @@ def build_route_definition(
                 )
             )
         elif isinstance(http_marker, Form):
-            if metadata.method in {"GET", "DELETE"}:
+            if metadata.method in {"GET", "HEAD", "DELETE"}:
                 raise RouteValidationError(
                     f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
                     f"cannot declare a form body parameter {param.name!r}."
@@ -323,7 +378,7 @@ def build_route_definition(
                 default=default_val,
             )
         elif _is_body_model(annotation):
-            if metadata.method in {"GET", "DELETE"}:
+            if metadata.method in {"GET", "HEAD", "DELETE"}:
                 raise RouteValidationError(
                     f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
                     f"cannot declare a request body parameter {param.name!r}."
@@ -370,13 +425,72 @@ def build_route_definition(
 
     ordered_path_specs = tuple(path_specs_by_name[name] for name in path_param_names)
 
+    if metadata.render == "ssg":
+        if metadata.method != "GET":
+            raise RouteValidationError("render='ssg' is only supported on GET routes.")
+        if path_param_names and metadata.static_paths is None:
+            raise RouteValidationError(
+                f"Parameterized SSG route {normalized_path!r} ({handler.__qualname__}) "
+                "must specify `static_paths=`."
+            )
+    elif metadata.static_paths is not None:
+        raise RouteValidationError("static_paths can only be specified when render='ssg'.")
+
     return_annotation: object = hints.get("return", inspect.Signature.empty)
-    is_response_return = _is_response_type(return_annotation)
+    unwrapped_return = _unwrap_annotated(return_annotation)
     if (
-        return_annotation is not inspect.Signature.empty
-        and return_annotation is not type(None)
-        and not is_response_return
+        metadata.render == "python"
+        and return_annotation is not inspect.Signature.empty
+        and unwrapped_return is not object
+        and not _is_python_html_return_type(return_annotation)
     ):
+        raise RouteValidationError(
+            f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
+            f"uses render='python' and must return HTML, SafeHTML, or Response, "
+            f"got {return_annotation!r}."
+        )
+    if (
+        metadata.render == "template"
+        and return_annotation is not inspect.Signature.empty
+        and unwrapped_return is not object
+        and not _is_template_return_type(return_annotation)
+    ):
+        raise RouteValidationError(
+            f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
+            f"uses render='template' and must return Template or Response, "
+            f"got {return_annotation!r}."
+        )
+    if (
+        metadata.render == "react"
+        and return_annotation is not inspect.Signature.empty
+        and unwrapped_return is not object
+        and not _is_react_return_type(return_annotation)
+    ):
+        raise RouteValidationError(
+            f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
+            f"uses render='react' and must return React or Response, "
+            f"got {return_annotation!r}."
+        )
+    if (
+        metadata.render == "ssg"
+        and return_annotation is not inspect.Signature.empty
+        and unwrapped_return is not object
+        and not _is_render_return_type(return_annotation)
+    ):
+        raise RouteValidationError(
+            f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
+            f"uses render='ssg' and must return HTML, SafeHTML, Template, React, or Response, "
+            f"got {return_annotation!r}."
+        )
+
+    is_render_return = _is_render_return_type(return_annotation)
+    skip_json_return_validation = (
+        return_annotation is inspect.Signature.empty
+        or return_annotation is type(None)
+        or is_render_return
+        or metadata.render in HTML_RENDER_MODES
+    )
+    if not skip_json_return_validation:
         try:
             TypeAdapter(cast("type[object]", return_annotation))
         except Exception as exc:
@@ -419,6 +533,8 @@ def build_route_definition(
         router_name=router_name,
         router_entry_index=router_entry_index,
         source_file=_relative_source_file(handler),
+        render_mode=metadata.render,
+        static_paths=metadata.static_paths,
     )
 
 

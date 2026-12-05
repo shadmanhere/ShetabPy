@@ -16,6 +16,7 @@ from shetabpy.core.asgi import (
     is_http_scope,
     is_lifespan_scope,
     send_bytes,
+    send_html_bytes,
     send_json_bytes,
     send_text,
 )
@@ -33,8 +34,11 @@ from shetabpy.core.compiler import (
 from shetabpy.core.context import (
     AppState,
     RequestContext,
+    get_active_render_mode,
     get_request_context,
     request_context_scope,
+    reset_active_render_mode,
+    set_active_render_mode,
 )
 from shetabpy.core.discovery import (
     DiscoveryResult,
@@ -46,14 +50,19 @@ from shetabpy.core.discovery import (
 )
 from shetabpy.core.lifecycle import LifecycleHook, LifecycleManager, LifecycleState
 from shetabpy.core.metadata import (
+    HTML_RENDER_MODES,
+    VALID_RENDER_MODES,
     ControllerMetadata,
     HTTPMethod,
     ParamSpec,
+    RenderMode,
     RouteDefinition,
     RouteMetadata,
 )
 
 __all__ = [
+    "HTML_RENDER_MODES",
+    "VALID_RENDER_MODES",
     "ASGIApp",
     "ASGIEvent",
     "ASGIHeader",
@@ -72,6 +81,7 @@ __all__ = [
     "LifespanScope",
     "ParamSpec",
     "Receive",
+    "RenderMode",
     "RequestContext",
     "RouteDefinition",
     "RouteMetadata",
@@ -87,6 +97,7 @@ __all__ = [
     "discover_from_modules",
     "encode_headers",
     "extract_header",
+    "get_active_render_mode",
     "get_request_context",
     "is_http_scope",
     "is_lifespan_scope",
@@ -95,7 +106,10 @@ __all__ = [
     "render_compiled_app_source",
     "render_manifest_json",
     "request_context_scope",
+    "reset_active_render_mode",
     "send_bytes",
+    "send_html_bytes",
     "send_json_bytes",
     "send_text",
+    "set_active_render_mode",
 ]
