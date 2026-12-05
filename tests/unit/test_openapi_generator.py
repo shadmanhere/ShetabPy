@@ -72,9 +72,16 @@ def test_generate_openapi_31_schema_and_components() -> None:
     post_op = paths["/orders"]["post"]
     req_body = cast("dict[str, object]", post_op["requestBody"])
     assert "application/json" in cast("dict[str, object]", req_body["content"])
-    post_responses = cast("dict[str, object]", post_op["responses"])
+    post_responses = cast("dict[str, dict[str, object]]", post_op["responses"])
     assert "201" in post_responses
+    assert "400" in post_responses
     assert "422" in post_responses
+    assert post_responses["422"]["content"] == {
+        "application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}
+    }
+    assert post_responses["400"]["content"] == {
+        "application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}
+    }
 
     login_op = paths["/login"]["post"]
     login_body = cast("dict[str, object]", login_op["requestBody"])
@@ -84,6 +91,9 @@ def test_generate_openapi_31_schema_and_components() -> None:
 
     components = cast("dict[str, dict[str, object]]", doc["components"])
     assert "TagItem" in components["schemas"]
+    assert "ErrorResponse" in components["schemas"]
+    assert "ErrorDetail" in components["schemas"]
+    assert "FieldError" in components["schemas"]
 
     rendered = render_openapi_json(registry)
     assert json.loads(rendered)["openapi"] == "3.1.0"

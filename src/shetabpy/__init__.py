@@ -48,6 +48,8 @@ from shetabpy.di import (
 from shetabpy.exceptions import (
     CaptiveDependencyError,
     CircularDependencyError,
+    ClientDisconnect,
+    CLIError,
     CompilationError,
     ConfigurationError,
     DIError,
@@ -55,6 +57,7 @@ from shetabpy.exceptions import (
     DuplicateRouteError,
     ErrorDetail,
     ErrorResponse,
+    FieldError,
     HTTPException,
     LifecycleError,
     MissingProviderError,
@@ -62,6 +65,7 @@ from shetabpy.exceptions import (
     RouteValidationError,
     ShetabError,
     serialize_error,
+    validation_http_exception,
 )
 from shetabpy.http import (
     AuthBackend,
@@ -166,9 +170,11 @@ __all__ = [
     "AuthBackend",
     "AuthIdentity",
     "BuildArtifactResult",
+    "CLIError",
     "CORSConfig",
     "CaptiveDependencyError",
     "CircularDependencyError",
+    "ClientDisconnect",
     "CompilationError",
     "CompiledApplication",
     "ConfigurationError",
@@ -188,6 +194,7 @@ __all__ = [
     "ErrorResponse",
     "ExceptionHandler",
     "ExecutionMode",
+    "FieldError",
     "FileRoute",
     "FileRoutingManifest",
     "Form",
@@ -289,4 +296,5 @@ __all__ = [
     "send_json_bytes",
     "send_text",
     "serialize_error",
+    "validation_http_exception",
 ]

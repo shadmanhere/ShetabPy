@@ -9,7 +9,7 @@ from urllib.parse import parse_qs
 from pydantic_core import from_json
 
 from shetabpy.core.asgi import HTTPScope, Receive
-from shetabpy.exceptions import HTTPException
+from shetabpy.exceptions import ClientDisconnect, HTTPException
 from shetabpy.http.headers import Headers, parse_cookies
 
 
@@ -128,7 +128,7 @@ class Request:
             event = await self._receive()
             event_type = event.get("type")
             if event_type == "http.disconnect":
-                break
+                raise ClientDisconnect("Client disconnected while reading request body.")
             if event_type != "http.request":
                 continue
             raw_chunk = event.get("body", b"")
@@ -155,23 +155,23 @@ class Request:
             return raw.decode(encoding)
         except UnicodeDecodeError as exc:
             raise HTTPException(
-                422,
+                400,
                 "Request body is not valid UTF-8 text.",
-                error_code="validation_error",
+                error_code="invalid_encoding",
             ) from exc
 
     async def json(self) -> object:
         """Parse the JSON request body using pydantic_core."""
         raw = await self.body()
         if not raw:
-            raise HTTPException(422, "Request JSON body is empty.", error_code="validation_error")
+            raise HTTPException(400, "Request JSON body is empty.", error_code="invalid_json")
         try:
             return cast("object", from_json(raw))
         except ValueError as exc:
             raise HTTPException(
-                422,
-                f"Invalid JSON body: {exc}",
-                error_code="validation_error",
+                400,
+                "Invalid JSON request body.",
+                error_code="invalid_json",
             ) from exc
 
     async def form_multi(self) -> dict[str, list[str]]:

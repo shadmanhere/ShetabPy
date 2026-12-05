@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Iterator
 from typing import Annotated, Protocol
 
@@ -207,3 +208,36 @@ async def test_overrides_support_class_instance_and_context_manager() -> None:
         assert await container.resolve(ClockProtocol) is restored
     finally:
         await container.shutdown()
+
+
+async def test_di_container_startup_cancellation_rolls_back_initialized_singletons() -> None:
+    events: list[str] = []
+
+    @Provider(scope=Scope.APPLICATION)
+    async def opened_resource() -> AsyncIterator[str]:
+        events.append("open")
+        try:
+            yield "ready"
+        finally:
+            events.append("closed")
+
+    @Provider(scope=Scope.APPLICATION)
+    async def blocking_resource(dep: Inject[str]) -> int:
+        del dep
+        await asyncio.sleep(10)
+        return 1
+
+    graph = DependencyGraph()
+    graph.add_provider(opened_resource)
+    graph.add_provider(blocking_resource)
+    graph.validate()
+    container = DIContainer(graph)
+
+    task = asyncio.create_task(container.startup())
+    await asyncio.sleep(0.01)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert events == ["open", "closed"]

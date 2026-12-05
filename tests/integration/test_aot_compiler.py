@@ -140,7 +140,9 @@ async def test_aot_build_generates_portable_compiled_app_and_serves_requests(
     assert r_ping.json() == {"pong": "yes"}
 
     assert r_bad_path.status_code == 422
+    assert r_bad_path.json()["error"]["errors"][0]["loc"] == ["path", "item_id"]
     assert r_bad_body.status_code == 422
+    assert r_bad_body.json()["error"]["errors"][0]["loc"] == ["body", "qty"]
 
     assert r_405.status_code == 405
     assert r_405.headers["allow"] == "GET"

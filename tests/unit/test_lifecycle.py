@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from shetabpy.core.asgi import ASGIEvent, LifespanScope
@@ -129,3 +131,49 @@ async def test_asgi_lifespan_protocol_startup_failure() -> None:
     assert len(sent) == 1
     assert sent[0]["type"] == "lifespan.startup.failed"
     assert "db unreachable" in str(sent[0]["message"])
+
+
+async def test_startup_cancellation_runs_rollback_and_propagates_cancelled_error() -> None:
+    manager = LifecycleManager()
+    events: list[str] = []
+
+    async def slow_start() -> None:
+        events.append("start")
+        await asyncio.sleep(10)
+
+    def cleanup() -> None:
+        events.append("cleanup")
+
+    manager.on_startup(slow_start)
+    manager.on_shutdown(cleanup)
+
+    task = asyncio.create_task(manager.startup())
+    await asyncio.sleep(0.01)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert manager.state == "failed"
+    assert events == ["start", "cleanup"]
+
+
+async def test_shutdown_preserves_multiple_errors_and_exception_group_cause() -> None:
+    manager = LifecycleManager()
+
+    def fail_one() -> None:
+        raise ValueError("first-err")
+
+    def fail_two() -> None:
+        raise RuntimeError("second-err")
+
+    manager.on_shutdown(fail_one)
+    manager.on_shutdown(fail_two)
+
+    await manager.startup()
+    with pytest.raises(LifecycleError) as exc_info:
+        await manager.shutdown()
+
+    err = exc_info.value
+    assert len(err.errors) == 2
+    assert isinstance(err.__cause__, ExceptionGroup)

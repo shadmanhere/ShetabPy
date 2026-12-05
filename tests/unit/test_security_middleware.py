@@ -169,6 +169,12 @@ async def test_auth_middleware_and_require_auth_extension_point() -> None:
     with pytest.raises(HTTPException) as exc_401:
         await _run_middleware_app(wrapped)
     assert exc_401.value.status_code == 401
+    assert exc_401.value.headers == {"WWW-Authenticate": "Bearer"}
+
+    with pytest.raises(HTTPException) as exc_401_custom:
+        require_auth(www_authenticate='Basic realm="Ops"')
+    assert exc_401_custom.value.status_code == 401
+    assert exc_401_custom.value.headers == {"WWW-Authenticate": 'Basic realm="Ops"'}
 
     with pytest.raises(HTTPException) as exc_403:
         await _run_middleware_app(wrapped, headers=((b"authorization", b"Bearer reader"),))

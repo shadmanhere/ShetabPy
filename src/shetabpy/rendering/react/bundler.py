@@ -357,23 +357,43 @@ def _build_shetab_router_source(
         not_found_decl,
         error_decl,
         "",
+        "export interface ShetabErrorBoundaryProps {",
+        "  children: React.ReactNode;",
+        "  fallback?: React.ReactNode | ((error: unknown) => React.ReactNode);",
+        "  onError?: (error: unknown, info: React.ErrorInfo) => void;",
+        "}",
+        "",
         "export class ShetabErrorBoundary extends React.Component<",
-        "  { children: React.ReactNode },",
+        "  ShetabErrorBoundaryProps,",
         "  { hasError: boolean; error: unknown }",
         "> {",
-        "  constructor(props: { children: React.ReactNode }) {",
+        "  constructor(props: ShetabErrorBoundaryProps) {",
         "    super(props);",
         "    this.state = { hasError: false, error: null };",
         "  }",
         "  static getDerivedStateFromError(error: unknown) {",
         "    return { hasError: true, error };",
         "  }",
+        "  componentDidCatch(error: unknown, info: React.ErrorInfo) {",
+        "    this.props.onError?.(error, info);",
+        '    console.error("[ShetabPy] React render error:", error, info);',
+        "  }",
         "  render() {",
         "    if (this.state.hasError) {",
+        '      if (typeof this.props.fallback === "function") {',
+        "        return this.props.fallback(this.state.error);",
+        "      }",
+        "      if (this.props.fallback !== undefined) {",
+        "        return this.props.fallback;",
+        "      }",
         "      if (CustomErrorPage) {",
         "        return React.createElement(CustomErrorPage, { error: this.state.error });",
         "      }",
-        '      return React.createElement("div", { className: "shetab-error" }, "Render Error");',
+        "      return React.createElement(",
+        '        "div",',
+        '        { className: "shetab-error", role: "alert" },',
+        '        "Render Error"',
+        "      );",
         "    }",
         "    return this.props.children;",
         "  }",
@@ -682,11 +702,26 @@ import {{ hydrateRoot }} from "react-dom/client";
 import {{ BrowserRouter }} from "react-router-dom";
 import {{ ShetabRouterApp }} from "./shetab-router";
 
+function safeParseJsonScript<T>(el: HTMLElement | null, fallback: T): T {{
+  if (!el || !el.textContent) {{
+    return fallback;
+  }}
+  try {{
+    return JSON.parse(el.textContent) as T;
+  }} catch (err) {{
+    console.error("[ShetabPy] Failed to parse hydration JSON payload:", err);
+    return fallback;
+  }}
+}}
+
 const rootEl = document.getElementById("root");
 const propsEl = document.getElementById("__shetab_props__");
 const routerEl = document.getElementById("__shetab_router__");
-const initialProps = propsEl && propsEl.textContent ? JSON.parse(propsEl.textContent) : {{}};
-const routerMeta = routerEl && routerEl.textContent ? JSON.parse(routerEl.textContent) : {{}};
+const initialProps = safeParseJsonScript<Record<string, unknown>>(propsEl, {{}});
+const routerMeta = safeParseJsonScript<{{ component?: string; location?: string }}>(
+  routerEl,
+  {{}}
+);
 const initialComponent = routerMeta.component || {json.dumps(comp_name)};
 const initialLocation = routerMeta.location || window.location.pathname + window.location.search;
 
@@ -745,28 +780,60 @@ export function renderPage(
 import {{ hydrateRoot }} from "react-dom/client";
 import PageComponent from {json.dumps(import_spec)};
 
+interface ShetabErrorBoundaryProps {{
+  children: React.ReactNode;
+  fallback?: React.ReactNode | ((error: unknown) => React.ReactNode);
+  onError?: (error: unknown, info: React.ErrorInfo) => void;
+}}
+
 class ShetabErrorBoundary extends React.Component<
-  {{ children: React.ReactNode }},
-  {{ hasError: boolean }}
+  ShetabErrorBoundaryProps,
+  {{ hasError: boolean; error: unknown }}
 > {{
-  constructor(props: {{ children: React.ReactNode }}) {{
+  constructor(props: ShetabErrorBoundaryProps) {{
     super(props);
-    this.state = {{ hasError: false }};
+    this.state = {{ hasError: false, error: null }};
   }}
-  static getDerivedStateFromError() {{
-    return {{ hasError: true }};
+  static getDerivedStateFromError(error: unknown) {{
+    return {{ hasError: true, error }};
+  }}
+  componentDidCatch(error: unknown, info: React.ErrorInfo) {{
+    this.props.onError?.(error, info);
+    console.error("[ShetabPy] React render error:", error, info);
   }}
   render() {{
     if (this.state.hasError) {{
-      return React.createElement("div", {{ className: "shetab-error" }}, "Render Error");
+      if (typeof this.props.fallback === "function") {{
+        return this.props.fallback(this.state.error);
+      }}
+      if (this.props.fallback !== undefined) {{
+        return this.props.fallback;
+      }}
+      return React.createElement(
+        "div",
+        {{ className: "shetab-error", role: "alert" }},
+        "Render Error"
+      );
     }}
     return this.props.children;
   }}
 }}
 
+function safeParseJsonScript(el: HTMLElement | null): Record<string, unknown> {{
+  if (!el || !el.textContent) {{
+    return {{}};
+  }}
+  try {{
+    return JSON.parse(el.textContent) as Record<string, unknown>;
+  }} catch (err) {{
+    console.error("[ShetabPy] Failed to parse __shetab_props__ payload:", err);
+    return {{}};
+  }}
+}}
+
 const rootEl = document.getElementById("root");
 const propsEl = document.getElementById("__shetab_props__");
-const props = propsEl && propsEl.textContent ? JSON.parse(propsEl.textContent) : {{}};
+const props = safeParseJsonScript(propsEl);
 if (rootEl) {{
   hydrateRoot(
     rootEl,
@@ -790,20 +857,36 @@ if (rootEl) {{
                         'import { renderToString } from "react-dom/server";',
                         *ssr_imports,
                         "",
+                        "interface ShetabErrorBoundaryProps {",
+                        "  children: React.ReactNode;",
+                        "  fallback?: React.ReactNode | ((error: unknown) => React.ReactNode);",
+                        "  onError?: (error: unknown, info: React.ErrorInfo) => void;",
+                        "}",
+                        "",
                         "class ShetabErrorBoundary extends React.Component<",
-                        "  { children: React.ReactNode },",
-                        "  { hasError: boolean }",
+                        "  ShetabErrorBoundaryProps,",
+                        "  { hasError: boolean; error: unknown }",
                         "> {",
-                        "  constructor(props: { children: React.ReactNode }) {",
+                        "  constructor(props: ShetabErrorBoundaryProps) {",
                         "    super(props);",
-                        "    this.state = { hasError: false };",
+                        "    this.state = { hasError: false, error: null };",
                         "  }",
-                        "  static getDerivedStateFromError() {",
-                        "    return { hasError: true };",
+                        "  static getDerivedStateFromError(error: unknown) {",
+                        "    return { hasError: true, error };",
+                        "  }",
+                        "  componentDidCatch(error: unknown, info: React.ErrorInfo) {",
+                        "    this.props.onError?.(error, info);",
+                        '    console.error("[ShetabPy] React render error:", error, info);',
                         "  }",
                         "  render() {",
                         "    if (this.state.hasError) {",
-                        '      return React.createElement("div", { className: "shetab-error" }, "Render Error");',  # noqa: E501
+                        '      if (typeof this.props.fallback === "function") {',
+                        "        return this.props.fallback(this.state.error);",
+                        "      }",
+                        "      if (this.props.fallback !== undefined) {",
+                        "        return this.props.fallback;",
+                        "      }",
+                        '      return React.createElement("div", { className: "shetab-error", role: "alert" }, "Render Error");',  # noqa: E501
                         "    }",
                         "    return this.props.children;",
                         "  }",

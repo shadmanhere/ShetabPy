@@ -151,7 +151,7 @@ class DIContainer:
         try:
             for token in self.graph.application_order:
                 await self.resolve(token)
-        except Exception:
+        except BaseException:
             await self.shutdown()
             raise
 

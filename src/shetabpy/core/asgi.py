@@ -62,14 +62,26 @@ def is_lifespan_scope(scope: Scope) -> TypeGuard[LifespanScope]:
     return scope.get("type") == "lifespan"
 
 
+def reject_header_control_chars(value: str, label: str) -> str:
+    """Reject CR, LF, and NUL control characters in HTTP header components."""
+    if "\r" in value or "\n" in value or "\x00" in value:
+        raise ValueError(f"Invalid control character in {label}.")
+    return value
+
+
 def encode_headers(headers: Mapping[str, str] | None) -> tuple[ASGIHeader, ...]:
     """Encode string HTTP headers into lowercased latin-1 ASGI header tuples."""
     if not headers:
         return ()
-    return tuple(
-        (name.strip().lower().encode("latin-1"), value.encode("latin-1"))
-        for name, value in headers.items()
-    )
+    encoded: list[ASGIHeader] = []
+    for raw_name, raw_value in headers.items():
+        reject_header_control_chars(raw_name, "header name")
+        clean_name = raw_name.strip().lower()
+        if not clean_name:
+            raise ValueError("Header name must not be empty.")
+        clean_value = reject_header_control_chars(raw_value, "header value")
+        encoded.append((clean_name.encode("latin-1"), clean_value.encode("latin-1")))
+    return tuple(encoded)
 
 
 def extract_header(scope: HTTPScope, header_name: bytes) -> str | None:

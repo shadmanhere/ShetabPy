@@ -43,7 +43,14 @@ from shetabpy.di.container import UNSET, DIContainer
 from shetabpy.di.providers import token_label
 from shetabpy.di.resolver import DependencyGraph
 from shetabpy.di.scopes import Scope
-from shetabpy.exceptions import CompilationError, ConfigurationError, HTTPException
+from shetabpy.exceptions import (
+    ClientDisconnect,
+    CompilationError,
+    ConfigurationError,
+    FieldError,
+    HTTPException,
+    validation_http_exception,
+)
 from shetabpy.http.headers import Headers, parse_cookies
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
@@ -91,57 +98,73 @@ _EMPTY_PATH_PARAMS: dict[str, str] = {}
 _CompiledDispatchFn = Callable[[HTTPScope, Receive, Send, dict[str, str]], Awaitable[None]]
 
 
-def coerce_bool(raw: str, param_name: str) -> bool:
+def coerce_bool(raw: str, param_name: str, *, location: str = "param") -> bool:
     """Parse a boolean query or path string strictly."""
     normalized = raw.strip().lower()
     if normalized in _TRUE_VALUES:
         return True
     if normalized in _FALSE_VALUES:
         return False
+    msg = f"Invalid boolean value {raw!r} for parameter {param_name!r}."
     raise HTTPException(
         422,
-        f"Invalid boolean value {raw!r} for parameter {param_name!r}.",
+        msg,
         error_code="validation_error",
+        errors=(FieldError(loc=(location, param_name), message=msg, type="bool_parsing"),),
     )
 
 
-def coerce_scalar(raw: str, target_type: object, param_name: str) -> object:
+def coerce_scalar(
+    raw: str,
+    target_type: object,
+    param_name: str,
+    *,
+    location: str = "param",
+) -> object:
     """Coerce a raw string parameter into its target scalar type."""
     if target_type is str:
         return raw
     if target_type is bool:
-        return coerce_bool(raw, param_name)
+        return coerce_bool(raw, param_name, location=location)
     if target_type is int:
         try:
             return int(raw)
         except ValueError as exc:
+            msg = f"Invalid integer value {raw!r} for parameter {param_name!r}."
             raise HTTPException(
                 422,
-                f"Invalid integer value {raw!r} for parameter {param_name!r}.",
+                msg,
                 error_code="validation_error",
+                errors=(FieldError(loc=(location, param_name), message=msg, type="int_parsing"),),
             ) from exc
     if target_type is float:
         try:
             return float(raw)
         except ValueError as exc:
+            msg = f"Invalid float value {raw!r} for parameter {param_name!r}."
             raise HTTPException(
                 422,
-                f"Invalid float value {raw!r} for parameter {param_name!r}.",
+                msg,
                 error_code="validation_error",
+                errors=(FieldError(loc=(location, param_name), message=msg, type="float_parsing"),),
             ) from exc
     if target_type is UUID:
         try:
             return UUID(raw)
         except ValueError as exc:
+            msg = f"Invalid UUID value {raw!r} for parameter {param_name!r}."
             raise HTTPException(
                 422,
-                f"Invalid UUID value {raw!r} for parameter {param_name!r}.",
+                msg,
                 error_code="validation_error",
+                errors=(FieldError(loc=(location, param_name), message=msg, type="uuid_parsing"),),
             ) from exc
+    msg = f"Unsupported parameter type for {param_name!r}."
     raise HTTPException(
         422,
-        f"Unsupported parameter type for {param_name!r}.",
+        msg,
         error_code="validation_error",
+        errors=(FieldError(loc=(location, param_name), message=msg, type="unsupported_type"),),
     )
 
 
@@ -181,7 +204,7 @@ async def read_request_body(receive: Receive, *, max_bytes: int = 1_048_576) -> 
         event = await receive()
         event_type = event.get("type")
         if event_type == "http.disconnect":
-            break
+            raise ClientDisconnect("Client disconnected while reading request body.")
         if event_type != "http.request":
             continue
         raw_chunk = event.get("body", b"")
@@ -599,7 +622,12 @@ def _build_specialized_route_handler(
 
         for p_spec in path_params_spec:
             raw_val = path_params[p_spec.name]
-            kwargs[p_spec.name] = coerce_scalar(raw_val, p_spec.annotation, p_spec.name)
+            kwargs[p_spec.name] = coerce_scalar(
+                raw_val,
+                p_spec.annotation,
+                p_spec.name,
+                location="path",
+            )
 
         if query_params_spec:
             query_map = parse_query_params(scope)
@@ -607,14 +635,27 @@ def _build_specialized_route_handler(
                 values = query_map.get(q_spec.name)
                 if not values:
                     if q_spec.required:
+                        msg = f"Missing required query parameter {q_spec.name!r}."
                         raise HTTPException(
                             422,
-                            f"Missing required query parameter {q_spec.name!r}.",
+                            msg,
                             error_code="validation_error",
+                            errors=(
+                                FieldError(
+                                    loc=("query", q_spec.name),
+                                    message=msg,
+                                    type="missing",
+                                ),
+                            ),
                         )
                     kwargs[q_spec.name] = q_spec.default if q_spec.has_default else None
                 else:
-                    kwargs[q_spec.name] = coerce_scalar(values[-1], q_spec.annotation, q_spec.name)
+                    kwargs[q_spec.name] = coerce_scalar(
+                        values[-1],
+                        q_spec.annotation,
+                        q_spec.name,
+                        location="query",
+                    )
 
         if header_params_spec:
             header_map = parse_header_map(scope)
@@ -623,14 +664,27 @@ def _build_specialized_route_handler(
                 raw_header = header_map.get(header_key)
                 if raw_header is None:
                     if h_spec.required:
+                        msg = f"Missing required header {header_key!r}."
                         raise HTTPException(
                             422,
-                            f"Missing required header {header_key!r}.",
+                            msg,
                             error_code="validation_error",
+                            errors=(
+                                FieldError(
+                                    loc=("header", header_key),
+                                    message=msg,
+                                    type="missing",
+                                ),
+                            ),
                         )
                     kwargs[h_spec.name] = h_spec.default if h_spec.has_default else None
                 else:
-                    kwargs[h_spec.name] = coerce_scalar(raw_header, h_spec.annotation, header_key)
+                    kwargs[h_spec.name] = coerce_scalar(
+                        raw_header,
+                        h_spec.annotation,
+                        header_key,
+                        location="header",
+                    )
 
         if cookie_params_spec:
             cookie_map = parse_cookie_map(scope)
@@ -639,14 +693,27 @@ def _build_specialized_route_handler(
                 raw_cookie = cookie_map.get(cookie_key)
                 if raw_cookie is None:
                     if c_spec.required:
+                        msg = f"Missing required cookie {cookie_key!r}."
                         raise HTTPException(
                             422,
-                            f"Missing required cookie {cookie_key!r}.",
+                            msg,
                             error_code="validation_error",
+                            errors=(
+                                FieldError(
+                                    loc=("cookie", cookie_key),
+                                    message=msg,
+                                    type="missing",
+                                ),
+                            ),
                         )
                     kwargs[c_spec.name] = c_spec.default if c_spec.has_default else None
                 else:
-                    kwargs[c_spec.name] = coerce_scalar(raw_cookie, c_spec.annotation, cookie_key)
+                    kwargs[c_spec.name] = coerce_scalar(
+                        raw_cookie,
+                        c_spec.annotation,
+                        cookie_key,
+                        location="cookie",
+                    )
 
         req_obj: Request | None = None
         if request_param_spec is not None:
@@ -665,11 +732,7 @@ def _build_specialized_route_handler(
                 try:
                     kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
                 except ValidationError as exc:
-                    raise HTTPException(
-                        422,
-                        f"Form validation failed: {exc.errors()[0]['msg']}",
-                        error_code="validation_error",
-                    ) from exc
+                    raise validation_http_exception(exc, source="form") from exc
             elif not form_data:
                 kwargs[form_param_spec.name] = (
                     form_param_spec.default if form_param_spec.has_default else None
@@ -678,20 +741,18 @@ def _build_specialized_route_handler(
                 try:
                     kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
                 except ValidationError as exc:
-                    raise HTTPException(
-                        422,
-                        f"Form validation failed: {exc.errors()[0]['msg']}",
-                        error_code="validation_error",
-                    ) from exc
+                    raise validation_http_exception(exc, source="form") from exc
 
         if body_param_spec is not None and body_adapter is not None:
             raw_body = await read_request_body(receive, max_bytes=max_body_bytes)
             if not raw_body:
                 if body_param_spec.required:
+                    msg = f"Missing required request body for parameter {body_param_spec.name!r}."
                     raise HTTPException(
                         422,
-                        f"Missing required request body for parameter {body_param_spec.name!r}.",
+                        msg,
                         error_code="validation_error",
+                        errors=(FieldError(loc=("body",), message=msg, type="missing"),),
                     )
                 kwargs[body_param_spec.name] = (
                     body_param_spec.default if body_param_spec.has_default else None
@@ -700,11 +761,7 @@ def _build_specialized_route_handler(
                 try:
                     kwargs[body_param_spec.name] = body_adapter.validate_json(raw_body)
                 except ValidationError as exc:
-                    raise HTTPException(
-                        422,
-                        f"Request validation failed: {exc.errors()[0]['msg']}",
-                        error_code="validation_error",
-                    ) from exc
+                    raise validation_http_exception(exc, source="body") from exc
 
         return kwargs
 
@@ -938,18 +995,24 @@ def _render_type_expr(annotation: object, imports: _ImportTracker) -> str:
     )
 
 
-def _scalar_coercer_expr(param: ParamSpec, raw_expr: str) -> str:
+def _scalar_coercer_expr(
+    param: ParamSpec,
+    raw_expr: str,
+    *,
+    location: str = "param",
+) -> str:
     target = param.annotation
+    param_label = param.alias or param.name
     if target is str:
         return raw_expr
     if target is bool:
-        return f"coerce_bool({raw_expr}, {param.name!r})"
+        return f"coerce_bool({raw_expr}, {param_label!r}, location={location!r})"
     if target is int:
-        return f"coerce_int({raw_expr}, {param.name!r})"
+        return f"coerce_int({raw_expr}, {param_label!r}, location={location!r})"
     if target is float:
-        return f"coerce_float({raw_expr}, {param.name!r})"
+        return f"coerce_float({raw_expr}, {param_label!r}, location={location!r})"
     if target is UUID:
-        return f"coerce_uuid({raw_expr}, {param.name!r})"
+        return f"coerce_uuid({raw_expr}, {param_label!r}, location={location!r})"
     raise CompilationError(f"Unsupported scalar type {target!r} for {param.name!r}.")
 
 
@@ -1342,7 +1405,7 @@ def render_compiled_app_source(
         lines.append("from shetabpy.di import UNSET, DIContainer, DependencyGraph")
     lines.extend(
         [
-            "from shetabpy.exceptions import HTTPException",
+            "from shetabpy.exceptions import FieldError, HTTPException, validation_http_exception",
             "from shetabpy.routing.matching import RouteMatcher",
             "",
             "type _RouteHandler = Callable[",
@@ -1519,7 +1582,7 @@ def render_compiled_app_source(
 
         call_args: list[str] = []
         for p_spec in route_def.path_params:
-            expr = _scalar_coercer_expr(p_spec, f"path_params[{p_spec.name!r}]")
+            expr = _scalar_coercer_expr(p_spec, f"path_params[{p_spec.name!r}]", location="path")
             var_name = f"_p_{p_spec.name}"
             handler_lines.append(f"{indent}{var_name} = {expr}")
             call_args.append(f"{p_spec.name}={var_name}")
@@ -1533,15 +1596,19 @@ def render_compiled_app_source(
                 handler_lines.append(f"{indent}if not {q_vals}:")
                 if q_spec.required:
                     msg = repr(f"Missing required query parameter {q_spec.name!r}.")
+                    err_expr = (
+                        f"(FieldError(loc=('query', {q_spec.name!r}), "
+                        f"message={msg}, type='missing'),)"
+                    )
                     handler_lines.append(
                         f"{indent}    raise HTTPException("
-                        f"422, {msg}, error_code='validation_error')"
+                        f"422, {msg}, error_code='validation_error', errors={err_expr})"
                     )
                 else:
                     default_expr = repr(q_spec.default) if q_spec.has_default else "None"
                     handler_lines.append(f"{indent}    {q_var} = {default_expr}")
                 handler_lines.append(f"{indent}else:")
-                coerced_q = _scalar_coercer_expr(q_spec, f"{q_vals}[-1]")
+                coerced_q = _scalar_coercer_expr(q_spec, f"{q_vals}[-1]", location="query")
                 handler_lines.append(f"{indent}    {q_var} = {coerced_q}")
                 call_args.append(f"{q_spec.name}={q_var}")
 
@@ -1555,15 +1622,19 @@ def render_compiled_app_source(
                 handler_lines.append(f"{indent}if {h_raw} is None:")
                 if h_spec.required:
                     msg = repr(f"Missing required header {h_key!r}.")
+                    err_expr = (
+                        f"(FieldError(loc=('header', {h_key!r}), "
+                        f"message={msg}, type='missing'),)"
+                    )
                     handler_lines.append(
                         f"{indent}    raise HTTPException("
-                        f"422, {msg}, error_code='validation_error')"
+                        f"422, {msg}, error_code='validation_error', errors={err_expr})"
                     )
                 else:
                     default_expr = repr(h_spec.default) if h_spec.has_default else "None"
                     handler_lines.append(f"{indent}    {h_var} = {default_expr}")
                 handler_lines.append(f"{indent}else:")
-                coerced_h = _scalar_coercer_expr(h_spec, h_raw)
+                coerced_h = _scalar_coercer_expr(h_spec, h_raw, location="header")
                 handler_lines.append(f"{indent}    {h_var} = {coerced_h}")
                 call_args.append(f"{h_spec.name}={h_var}")
 
@@ -1577,15 +1648,19 @@ def render_compiled_app_source(
                 handler_lines.append(f"{indent}if {c_raw} is None:")
                 if c_spec.required:
                     msg = repr(f"Missing required cookie {c_key!r}.")
+                    err_expr = (
+                        f"(FieldError(loc=('cookie', {c_key!r}), "
+                        f"message={msg}, type='missing'),)"
+                    )
                     handler_lines.append(
                         f"{indent}    raise HTTPException("
-                        f"422, {msg}, error_code='validation_error')"
+                        f"422, {msg}, error_code='validation_error', errors={err_expr})"
                     )
                 else:
                     default_expr = repr(c_spec.default) if c_spec.has_default else "None"
                     handler_lines.append(f"{indent}    {c_var} = {default_expr}")
                 handler_lines.append(f"{indent}else:")
-                coerced_c = _scalar_coercer_expr(c_spec, c_raw)
+                coerced_c = _scalar_coercer_expr(c_spec, c_raw, location="cookie")
                 handler_lines.append(f"{indent}    {c_var} = {coerced_c}")
                 call_args.append(f"{c_spec.name}={c_var}")
 
@@ -1605,7 +1680,6 @@ def render_compiled_app_source(
                     f"{indent}_form_data = await Request("
                     f"scope, receive, max_body_bytes={max_body_bytes}).form()"
                 )
-            form_err = "f\"Form validation failed: {exc.errors()[0]['msg']}\""
             default_form_expr = repr(f_spec.default) if f_spec.has_default else "None"
             handler_lines.extend(
                 [
@@ -1615,11 +1689,7 @@ def render_compiled_app_source(
                     f"{indent}    try:",
                     f"{indent}        _form_val = {form_adapter_name}.validate_python(_form_data)",
                     f"{indent}    except ValidationError as exc:",
-                    f"{indent}        raise HTTPException(",
-                    f"{indent}            422,",
-                    f"{indent}            {form_err},",
-                    f'{indent}            error_code="validation_error",',
-                    f"{indent}        ) from exc",
+                    f"{indent}        raise validation_http_exception(exc, source='form') from exc",
                 ]
             )
             call_args.append(f"{f_spec.name}=_form_val")
@@ -1632,24 +1702,21 @@ def render_compiled_app_source(
             handler_lines.append(f"{indent}if not _raw_body:")
             if b_spec.required:
                 msg = repr(f"Missing required request body for parameter {b_spec.name!r}.")
+                err_expr = f"(FieldError(loc=('body',), message={msg}, type='missing'),)"
                 handler_lines.append(
-                    f"{indent}    raise HTTPException(422, {msg}, error_code='validation_error')"
+                    f"{indent}    raise HTTPException("
+                    f"422, {msg}, error_code='validation_error', errors={err_expr})"
                 )
             else:
                 b_default = repr(b_spec.default) if b_spec.has_default else "None"
                 handler_lines.append(f"{indent}    _body = {b_default}")
-            err_msg = "f\"Request validation failed: {exc.errors()[0]['msg']}\""
             handler_lines.extend(
                 [
                     f"{indent}else:",
                     f"{indent}    try:",
                     f"{indent}        _body = {body_adapter_name}.validate_json(_raw_body)",
                     f"{indent}    except ValidationError as exc:",
-                    f"{indent}        raise HTTPException(",
-                    f"{indent}            422,",
-                    f"{indent}            {err_msg},",
-                    f'{indent}            error_code="validation_error",',
-                    f"{indent}        ) from exc",
+                    f"{indent}        raise validation_http_exception(exc, source='body') from exc",
                 ]
             )
             call_args.append(f"{b_spec.name}=_body")
@@ -2236,39 +2303,45 @@ def render_compiled_app_source(
     return "\n".join(lines)
 
 
-def coerce_int(raw: str, param_name: str) -> int:
+def coerce_int(raw: str, param_name: str, *, location: str = "param") -> int:
     """Parse an integer query or path string strictly."""
     try:
         return int(raw)
     except ValueError as exc:
+        msg = f"Invalid integer value {raw!r} for parameter {param_name!r}."
         raise HTTPException(
             422,
-            f"Invalid integer value {raw!r} for parameter {param_name!r}.",
+            msg,
             error_code="validation_error",
+            errors=(FieldError(loc=(location, param_name), message=msg, type="int_parsing"),),
         ) from exc
 
 
-def coerce_float(raw: str, param_name: str) -> float:
+def coerce_float(raw: str, param_name: str, *, location: str = "param") -> float:
     """Parse a float query or path string strictly."""
     try:
         return float(raw)
     except ValueError as exc:
+        msg = f"Invalid float value {raw!r} for parameter {param_name!r}."
         raise HTTPException(
             422,
-            f"Invalid float value {raw!r} for parameter {param_name!r}.",
+            msg,
             error_code="validation_error",
+            errors=(FieldError(loc=(location, param_name), message=msg, type="float_parsing"),),
         ) from exc
 
 
-def coerce_uuid(raw: str, param_name: str) -> UUID:
+def coerce_uuid(raw: str, param_name: str, *, location: str = "param") -> UUID:
     """Parse a UUID query or path string strictly."""
     try:
         return UUID(raw)
     except ValueError as exc:
+        msg = f"Invalid UUID value {raw!r} for parameter {param_name!r}."
         raise HTTPException(
             422,
-            f"Invalid UUID value {raw!r} for parameter {param_name!r}.",
+            msg,
             error_code="validation_error",
+            errors=(FieldError(loc=(location, param_name), message=msg, type="uuid_parsing"),),
         ) from exc
 
 

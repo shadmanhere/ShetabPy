@@ -56,9 +56,14 @@ class LifecycleManager:
             if rollback_errors:
                 raise LifecycleError(
                     f"Startup failed ({exc}); rollback shutdown also encountered errors: "
-                    f"{rollback_errors!r}"
+                    f"{rollback_errors!r}",
+                    errors=[exc, *rollback_errors],
                 ) from exc
-            raise LifecycleError(f"Startup failed: {exc}") from exc
+            raise LifecycleError(f"Startup failed: {exc}", errors=[exc]) from exc
+        except BaseException:
+            self._state = "failed"
+            await self._run_shutdown_hooks()
+            raise
         self._state = "running"
 
     async def shutdown(self) -> None:
@@ -70,10 +75,14 @@ class LifecycleManager:
         errors = await self._run_shutdown_hooks()
         if errors:
             self._state = "failed"
+            cause: BaseException = (
+                errors[0] if len(errors) == 1 else ExceptionGroup("Shutdown hooks failed", errors)
+            )
             raise LifecycleError(
                 f"Shutdown encountered {len(errors)} error(s): "
-                + "; ".join(str(err) for err in errors)
-            )
+                + "; ".join(str(err) for err in errors),
+                errors=errors,
+            ) from cause
         self._state = "stopped"
 
     async def _run_shutdown_hooks(self) -> list[Exception]:

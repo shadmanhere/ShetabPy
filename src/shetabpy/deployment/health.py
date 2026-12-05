@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -25,8 +26,11 @@ class HealthCheckResult:
 class HealthRegistry:
     """Instance-scoped registry of readiness health checks."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, logger: logging.Logger | None = None) -> None:
         self._checks: dict[str, HealthCheckFn] = {}
+        self._logger: logging.Logger = (
+            logger if logger is not None else logging.getLogger("shetabpy.health")
+        )
 
     def add_check(self, name: str, check: HealthCheckFn) -> None:
         """Register a named sync or async readiness check."""
@@ -45,7 +49,13 @@ class HealthRegistry:
             try:
                 outcome = check_fn()
                 passed = bool(await outcome) if inspect.isawaitable(outcome) else bool(outcome)
-            except Exception:
+            except Exception as exc:
+                self._logger.warning(
+                    "Readiness check %r raised an exception",
+                    name,
+                    extra={"check": name},
+                    exc_info=exc,
+                )
                 passed = False
             results[name] = passed
             if not passed:

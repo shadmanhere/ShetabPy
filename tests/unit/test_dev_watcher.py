@@ -111,3 +111,26 @@ async def v2() -> dict[str, int]:
     route_file.write_text("def broken(:\n", encoding="utf-8")
     assert watcher.check_once() is True
     assert "rebuild failed" in events[-1]
+
+
+def test_dev_watcher_run_loop_survives_unexpected_snapshot_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    watcher = DevBuildWatcher(
+        ["dummy_pkg"],
+        tmp_path / ".shetab",
+        watch_paths=[tmp_path],
+        poll_interval=0.01,
+        on_event=events.append,
+    )
+
+    def boom_snapshot() -> dict[Path, tuple[int, int]]:
+        raise RuntimeError("transient walk failure")
+
+    monkeypatch.setattr(watcher, "_take_snapshot", boom_snapshot)
+    with watcher:
+        time.sleep(0.05)
+
+    assert any("watcher error: transient walk failure" in msg for msg in events)

@@ -213,7 +213,7 @@ def _fetch_remote_image_bytes(
     except OSError as exc:
         raise HTTPException(
             502,
-            f"Failed to fetch remote image: {exc}",
+            "Failed to fetch remote image.",
             error_code="remote_image_fetch_failed",
         ) from exc
     if len(data) > max_bytes:

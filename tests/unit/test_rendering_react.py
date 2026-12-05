@@ -213,3 +213,51 @@ async def test_react_renderer_escapes_props_xss_and_python_apps_need_no_node(
     app = Shetab(routes=[py_route], auto_discover=False)
     assert not app.render_registry.has("react")
     assert py_route.__name__ == "py_route"
+
+
+def test_react_bundler_emits_resilient_error_boundary_and_safe_props_parse(
+    tmp_path: Path,
+) -> None:
+    from shetabpy.rendering.react.bundler import ViteBundler
+
+    fe_dir = tmp_path / "frontend"
+    pages_dir = fe_dir / "pages"
+    pages_dir.mkdir(parents=True)
+    page_file = pages_dir / "Home.tsx"
+    page_file.write_text(
+        "export default function Home() { return <div>Home</div>; }\n",
+        encoding="utf-8",
+    )
+    vite_bin = fe_dir / "node_modules" / "vite" / "bin" / "vite.js"
+    vite_bin.parent.mkdir(parents=True)
+    vite_bin.write_text("// stub\n", encoding="utf-8")
+
+    cfg = ReactConfig(frontend_dir=str(fe_dir), pages_dir=str(pages_dir))
+    bundler = ViteBundler()
+    captured_cmds: list[list[str]] = []
+
+    def fake_run_vite(cmd: list[str]) -> None:
+        captured_cmds.append(cmd)
+
+    bundler._run_vite = fake_run_vite  # type: ignore[method-assign]
+    (tmp_path / ".shetab" / "assets" / ".vite").mkdir(parents=True)
+    (tmp_path / ".shetab" / "assets" / ".vite" / "manifest.json").write_text(
+        "{}",
+        encoding="utf-8",
+    )
+
+    bundler.build(cfg, output_dir=tmp_path / ".shetab", pages={"Home": str(page_file)})
+
+    hydrate_tsx = (tmp_path / ".shetab" / ".vite-entries" / "hydrate_Home.tsx").read_text(
+        encoding="utf-8"
+    )
+    ssr_tsx = (tmp_path / ".shetab" / ".vite-entries" / "ssr-entry.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert len(captured_cmds) == 2
+    assert "componentDidCatch" in hydrate_tsx
+    assert "fallback?" in hydrate_tsx
+    assert "onError?" in hydrate_tsx
+    assert "safeParseJsonScript" in hydrate_tsx
+    assert "try {" in hydrate_tsx
+    assert "componentDidCatch" in ssr_tsx

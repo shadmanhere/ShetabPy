@@ -603,3 +603,45 @@ def test_cli_skills_new_and_update_old_scaffold(
     assert main(["skills", "update", "--force"]) == 0
     capsys.readouterr()
     assert f'framework_version: "{__version__}"' in skill_md.read_text(encoding="utf-8")
+
+
+def test_cli_hardened_error_handling_exit_codes_and_verbose(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import importlib
+
+    from shetabpy.exceptions import CLIError, ShetabError
+
+    cli_main = importlib.import_module("shetabpy.cli.main")
+
+    with pytest.raises(ShetabError):
+        raise CLIError("bad cli arg")
+
+    def raise_os_error(_args: object) -> int:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli_main, "_cmd_check", raise_os_error)
+    assert main(["check"]) == 1
+    assert "error: disk full" in capsys.readouterr().err
+
+    def raise_unexpected(_args: object) -> int:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli_main, "_cmd_check", raise_unexpected)
+    assert main(["check"]) == 1
+    err_concise = capsys.readouterr().err
+    assert "error: unexpected RuntimeError: boom" in err_concise
+    assert "--verbose" in err_concise
+
+    assert main(["--verbose", "check"]) == 1
+    err_verbose = capsys.readouterr().err
+    assert "Traceback (most recent call last):" in err_verbose
+    assert "RuntimeError: boom" in err_verbose
+
+    def raise_interrupt(_args: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_main, "_cmd_check", raise_interrupt)
+    assert main(["check"]) == 130
+    assert "Interrupted." in capsys.readouterr().err

@@ -10,6 +10,7 @@ from typing import Annotated, Union, cast, get_args, get_origin
 from pydantic import TypeAdapter
 
 from shetabpy.core.metadata import HTML_RENDER_MODES, ParamSpec, RouteDefinition
+from shetabpy.exceptions import ErrorResponse
 from shetabpy.http.response import HTMLResponse, Response
 from shetabpy.rendering.html import SafeHTML
 from shetabpy.rendering.types import RenderResult
@@ -129,6 +130,7 @@ def generate_openapi_schema(
     paths: dict[str, dict[str, object]] = {}
     components_schemas: dict[str, dict[str, object]] = {}
     seen_op_ids: set[str] = set()
+    needs_error_schema = False
 
     for route_def in routes:
         parameters: list[dict[str, object]] = []
@@ -220,12 +222,36 @@ def generate_openapi_schema(
             parameters or route_def.body_param is not None or route_def.form_param is not None
         )
         if has_validation_inputs and status_key != "422":
-            responses["422"] = {"description": "Validation Error"}
+            needs_error_schema = True
+            responses["422"] = {
+                "description": "Validation Error",
+                "content": {
+                    "application/json": {
+                        "schema": {"$ref": "#/components/schemas/ErrorResponse"},
+                    },
+                },
+            }
+        if route_def.body_param is not None and status_key != "400":
+            needs_error_schema = True
+            responses["400"] = {
+                "description": "Bad Request",
+                "content": {
+                    "application/json": {
+                        "schema": {"$ref": "#/components/schemas/ErrorResponse"},
+                    },
+                },
+            }
 
         operation["responses"] = responses
 
         path_item = paths.setdefault(route_def.normalized_path, {})
         path_item[route_def.method.lower()] = operation
+
+    if needs_error_schema:
+        components_schemas["ErrorResponse"] = _schema_for_annotation(
+            ErrorResponse,
+            components_schemas,
+        )
 
     document: dict[str, object] = {
         "openapi": "3.1.0",

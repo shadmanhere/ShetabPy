@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from shetabpy import __version__
-from shetabpy.exceptions import ShetabError
+from shetabpy.exceptions import CLIError
 
 DEFAULT_SKILLS_DIR = ".agents/skills"
 SKILLS_MANIFEST_NAME = ".shetabpy-skills.json"
@@ -91,13 +91,13 @@ def _resolve_skills_dir(cwd: Path, dir_arg: str | None = None) -> Path:
     resolved_cwd = cwd.resolve()
     raw_dir = DEFAULT_SKILLS_DIR if dir_arg is None else dir_arg.strip()
     if not raw_dir:
-        raise ShetabError("Skills directory --dir must not be empty.")
+        raise CLIError("Skills directory --dir must not be empty.")
     rel_dir = Path(raw_dir)
     if rel_dir.is_absolute():
-        raise ShetabError("Skills directory --dir must be project-relative, not absolute.")
+        raise CLIError("Skills directory --dir must be project-relative, not absolute.")
     candidate = (resolved_cwd / rel_dir).resolve()
     if not candidate.is_relative_to(resolved_cwd):
-        raise ShetabError("Skills directory --dir must stay inside the project root.")
+        raise CLIError("Skills directory --dir must stay inside the project root.")
     return candidate
 
 
@@ -430,15 +430,15 @@ def _load_manifest(manifest_path: Path) -> tuple[str | None, dict[str, str]] | N
     try:
         raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ShetabError(
+        raise CLIError(
             f"Failed to read skills manifest {manifest_path.as_posix()!r}: {exc}"
         ) from exc
 
     if not isinstance(raw, dict):
-        raise ShetabError(f"Invalid skills manifest {manifest_path.as_posix()!r}: expected object.")
+        raise CLIError(f"Invalid skills manifest {manifest_path.as_posix()!r}: expected object.")
     data = cast("dict[str, object]", raw)
     if data.get("managed_by") != "shetabpy" or not isinstance(data.get("schema_version"), int):
-        raise ShetabError(
+        raise CLIError(
             f"Invalid skills manifest {manifest_path.as_posix()!r}: unrecognized metadata."
         )
 
@@ -446,17 +446,17 @@ def _load_manifest(manifest_path: Path) -> tuple[str | None, dict[str, str]] | N
     installed_version = raw_version if isinstance(raw_version, str) and raw_version else None
     raw_files = data.get("files")
     if not isinstance(raw_files, dict):
-        raise ShetabError(
+        raise CLIError(
             f"Invalid skills manifest {manifest_path.as_posix()!r}: 'files' must be an object."
         )
 
     files: dict[str, str] = {}
     for rel_key, digest in cast("dict[object, object]", raw_files).items():
         if not isinstance(rel_key, str) or not isinstance(digest, str):
-            raise ShetabError(f"Invalid entry in skills manifest {manifest_path.as_posix()!r}.")
+            raise CLIError(f"Invalid entry in skills manifest {manifest_path.as_posix()!r}.")
         rel_path = Path(rel_key)
         if rel_path.is_absolute() or ".." in rel_path.parts or not rel_key.strip():
-            raise ShetabError(f"Unsafe relative path {rel_key!r} in skills manifest.")
+            raise CLIError(f"Unsafe relative path {rel_key!r} in skills manifest.")
         files[rel_key] = digest
     return (installed_version, files)
 
@@ -565,7 +565,7 @@ def install_or_update_skills(
     if not force:
         if status.modified_files:
             modified_str = ", ".join(p.as_posix() for p in status.modified_files)
-            raise ShetabError(
+            raise CLIError(
                 f"Refusing to overwrite locally modified skill file(s): {modified_str}. "
                 "Pass --force to overwrite."
             )
@@ -577,7 +577,7 @@ def install_or_update_skills(
             ]
             if existing_unmanaged:
                 existing_str = ", ".join(p.as_posix() for p in existing_unmanaged)
-                raise ShetabError(
+                raise CLIError(
                     f"Unmanaged skill file(s) already exist: {existing_str}. "
                     "Pass --force to adopt and overwrite."
                 )

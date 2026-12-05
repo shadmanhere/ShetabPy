@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import html
 import string
-from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from typing import cast
 
 from pydantic_core import to_json
 
 from shetabpy.core.asgi import HTTPScope, Receive, Send, send_html_bytes
 from shetabpy.core.metadata import RenderMode
-from shetabpy.exceptions import RenderError
+from shetabpy.exceptions import FieldError, RenderError
 from shetabpy.http.response import HTMLResponse, Response, StreamingResponse
 
 
@@ -208,6 +208,8 @@ def render_html_error_page(
     message: str,
     *,
     code: str | None = None,
+    request_id: str | None = None,
+    errors: Sequence[FieldError] | None = None,
     debug_detail: str | None = None,
 ) -> bytes:
     """Render an auto-escaped standalone HTML error page for rendered routes."""
@@ -217,6 +219,19 @@ def render_html_error_page(
         if code is not None
         else ""
     )
+    request_id_block = (
+        f'<p class="request-id">Request ID: <code>{html.escape(request_id, quote=True)}</code></p>'
+        if request_id is not None
+        else ""
+    )
+    errors_block = ""
+    if errors:
+        error_items = "".join(
+            f"<li><code>{html.escape('.'.join(str(p) for p in item.loc), quote=True)}</code>: "
+            f"{html.escape(item.message, quote=True)}</li>"
+            for item in errors
+        )
+        errors_block = f'<ul class="errors">{error_items}</ul>'
     detail_block = (
         f"<pre>{html.escape(debug_detail, quote=True)}</pre>" if debug_detail is not None else ""
     )
@@ -232,7 +247,8 @@ def render_html_error_page(
         "max-width:44rem;padding:0 1.25rem;color:#111827;background:#f9fafb;line-height:1.5}"
         "main{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:1.5rem 2rem}"
         "h1{margin:0 0 .5rem;font-size:1.5rem}"
-        ".code{color:#4b5563;font-size:.9rem}"
+        ".code,.request-id{color:#4b5563;font-size:.9rem}"
+        ".errors{margin:.75rem 0;padding-left:1.25rem;color:#991b1b;font-size:.92rem}"
         "pre{background:#111827;color:#f3f4f6;padding:1rem;border-radius:6px;overflow-x:auto}"
         "</style>\n"
         "</head>\n"
@@ -240,6 +256,8 @@ def render_html_error_page(
         "  <main>\n"
         f"    <h1>{status} &mdash; {escaped_msg}</h1>\n"
         f"    {code_block}\n"
+        f"    {request_id_block}\n"
+        f"    {errors_block}\n"
         f"    {detail_block}\n"
         "  </main>\n"
         "</body>\n"

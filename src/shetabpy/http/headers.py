@@ -5,15 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Literal, cast
 
-from shetabpy.core.asgi import ASGIHeader
+from shetabpy.core.asgi import ASGIHeader, reject_header_control_chars
 
 SameSite = Literal["lax", "strict", "none"]
-
-
-def _reject_header_newlines(value: str, label: str) -> str:
-    if "\r" in value or "\n" in value or "\x00" in value:
-        raise ValueError(f"Invalid control character in {label}.")
-    return value
 
 
 class Headers(Mapping[str, str]):
@@ -103,8 +97,8 @@ class MutableHeaders:
 
     def set(self, key: str, value: str) -> None:
         """Set *key* to *value*, replacing any existing entries for *key*."""
-        clean_key = _reject_header_newlines(key.strip().lower(), "header name")
-        clean_val = _reject_header_newlines(value, "header value")
+        clean_key = reject_header_control_chars(key.strip().lower(), "header name")
+        clean_val = reject_header_control_chars(value, "header value")
         target = clean_key.encode("latin-1")
         encoded_val = clean_val.encode("latin-1")
         self._headers = [(n, v) for n, v in self._headers if n != target]
@@ -117,8 +111,8 @@ class MutableHeaders:
 
     def append(self, key: str, value: str) -> None:
         """Append a header entry without replacing existing entries (e.g. Set-Cookie)."""
-        clean_key = _reject_header_newlines(key.strip().lower(), "header name")
-        clean_val = _reject_header_newlines(value, "header value")
+        clean_key = reject_header_control_chars(key.strip().lower(), "header name")
+        clean_val = reject_header_control_chars(value, "header value")
         self._headers.append((clean_key.encode("latin-1"), clean_val.encode("latin-1")))
 
     def remove(self, key: str) -> None:
@@ -163,10 +157,10 @@ def format_set_cookie(
     samesite: SameSite = "lax",
 ) -> str:
     """Format a Set-Cookie header value with secure defaults and injection checks."""
-    clean_key = _reject_header_newlines(key.strip(), "cookie name")
+    clean_key = reject_header_control_chars(key.strip(), "cookie name")
     if not clean_key or ";" in clean_key or "=" in clean_key:
         raise ValueError(f"Invalid cookie name {key!r}.")
-    clean_val = _reject_header_newlines(value, "cookie value")
+    clean_val = reject_header_control_chars(value, "cookie value")
     if ";" in clean_val:
         raise ValueError("Cookie value must not contain ';'.")
     if samesite == "none" and not secure:
@@ -174,9 +168,9 @@ def format_set_cookie(
 
     parts: list[str] = [f"{clean_key}={clean_val}"]
     if path:
-        parts.append(f"Path={_reject_header_newlines(path, 'cookie path')}")
+        parts.append(f"Path={reject_header_control_chars(path, 'cookie path')}")
     if domain is not None:
-        parts.append(f"Domain={_reject_header_newlines(domain, 'cookie domain')}")
+        parts.append(f"Domain={reject_header_control_chars(domain, 'cookie domain')}")
     if max_age is not None:
         parts.append(f"Max-Age={max_age}")
     if secure:

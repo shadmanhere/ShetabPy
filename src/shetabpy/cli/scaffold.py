@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from shetabpy.core.discovery import load_pyproject_scan_config
-from shetabpy.exceptions import ShetabError
+from shetabpy.exceptions import CLIError
 
 ScaffoldComponent = Literal["model", "repository", "service", "controller"]
 
@@ -47,7 +47,7 @@ def _singularize_word(word: str) -> str:
 def _to_pascal_entity(identifier: str) -> str:
     words = [part for part in identifier.split("_") if part]
     if not words:
-        raise ShetabError(f"Cannot derive entity class name from {identifier!r}.")
+        raise CLIError(f"Cannot derive entity class name from {identifier!r}.")
     words[-1] = _singularize_word(words[-1])
     return "".join(f"{word[:1].upper()}{word[1:]}" for word in words)
 
@@ -56,9 +56,9 @@ def parse_module_spec(raw_name: str) -> ModuleSpec:
     """Validate and normalize a module name or slash-separated relative path."""
     cleaned = raw_name.strip()
     if not cleaned:
-        raise ShetabError("Module name must not be empty.")
+        raise CLIError("Module name must not be empty.")
     if "\\" in cleaned or cleaned.startswith("/") or Path(cleaned).is_absolute():
-        raise ShetabError(
+        raise CLIError(
             f"Module name {raw_name!r} must be a relative name or slash-separated path."
         )
 
@@ -67,12 +67,12 @@ def parse_module_spec(raw_name: str) -> ModuleSpec:
     slugs: list[str] = []
     for part in raw_parts:
         if not part or part in {".", ".."}:
-            raise ShetabError(f"Invalid module path segment in {raw_name!r}.")
+            raise CLIError(f"Invalid module path segment in {raw_name!r}.")
         if part.startswith("-") or part.endswith("-") or "--" in part:
-            raise ShetabError(f"Invalid hyphen placement in module segment {part!r}.")
+            raise CLIError(f"Invalid hyphen placement in module segment {part!r}.")
         ident = part.replace("-", "_").lower()
         if not ident.isidentifier() or keyword.iskeyword(ident):
-            raise ShetabError(
+            raise CLIError(
                 f"Module segment {part!r} must be a valid non-keyword Python identifier."
             )
         segments.append(ident)
@@ -101,25 +101,25 @@ def resolve_target_base_dir(
     if dir_arg is not None:
         cleaned_dir = dir_arg.strip()
         if not cleaned_dir:
-            raise ShetabError("Target directory --dir must not be empty.")
+            raise CLIError("Target directory --dir must not be empty.")
         rel_dir = Path(cleaned_dir)
         if rel_dir.is_absolute():
-            raise ShetabError("Target directory --dir must be project-relative, not absolute.")
+            raise CLIError("Target directory --dir must be project-relative, not absolute.")
         candidate = (resolved_cwd / rel_dir).resolve()
         if not candidate.is_relative_to(resolved_cwd):
-            raise ShetabError("Target directory --dir must stay inside the project root.")
+            raise CLIError("Target directory --dir must stay inside the project root.")
         return candidate
 
     pkg_name: str
     if package_arg is not None:
         cleaned_pkg = package_arg.strip()
         if not cleaned_pkg:
-            raise ShetabError("Package name --package must not be empty.")
+            raise CLIError("Package name --package must not be empty.")
         pkg_name = cleaned_pkg
     else:
         scan_modules, _ = load_pyproject_scan_config(cwd)
         if not scan_modules:
-            raise ShetabError(
+            raise CLIError(
                 "No target package found. Pass --package, --dir, or configure "
                 "[tool.shetabpy].scan in pyproject.toml."
             )
@@ -127,7 +127,7 @@ def resolve_target_base_dir(
 
     pkg_parts = pkg_name.split(".")
     if any(not part.isidentifier() or keyword.iskeyword(part) for part in pkg_parts):
-        raise ShetabError(f"Target package {pkg_name!r} is not a valid Python package path.")
+        raise CLIError(f"Target package {pkg_name!r} is not a valid Python package path.")
 
     pkg_rel = Path(*pkg_parts)
     src_pkg = resolved_cwd / "src" / pkg_rel
@@ -492,7 +492,7 @@ def _write_targets(
         existing = [path for path, _ in files if path.exists()]
         if existing:
             rel_existing = ", ".join(path.relative_to(resolved_cwd).as_posix() for path in existing)
-            raise ShetabError(
+            raise CLIError(
                 f"Target file(s) already exist: {rel_existing}. Pass --force to overwrite."
             )
 

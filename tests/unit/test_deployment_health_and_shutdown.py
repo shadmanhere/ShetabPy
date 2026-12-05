@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import httpx
+import pytest
 
 from shetabpy import (
     GET,
@@ -15,7 +17,9 @@ from shetabpy import (
 )
 
 
-async def test_health_registry_liveness_and_readiness_checks() -> None:
+async def test_health_registry_liveness_and_readiness_checks(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     registry = HealthRegistry()
     db_ok = True
 
@@ -45,9 +49,16 @@ async def test_health_registry_liveness_and_readiness_checks() -> None:
     assert ready_draining.checks["draining"] is False
 
     registry.add_check("cache", check_broken)
-    ready_exc = await registry.check_readiness()
+    with caplog.at_level(logging.WARNING, logger="shetabpy.health"):
+        ready_exc = await registry.check_readiness()
     assert ready_exc.status == "unavailable"
     assert ready_exc.checks["cache"] is False
+    assert any(
+        rec.levelname == "WARNING"
+        and "cache" in rec.getMessage()
+        and "redis down" in str(rec.exc_info)
+        for rec in caplog.records
+    )
 
 
 async def test_shutdown_controller_drains_inflight_requests_and_rejects_new_traffic() -> None:

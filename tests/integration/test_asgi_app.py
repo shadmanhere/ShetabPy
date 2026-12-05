@@ -26,11 +26,14 @@ async def test_default_app_returns_structured_404() -> None:
         response = await client.get("/missing")
 
     assert response.status_code == 404
+    req_id = response.headers["x-request-id"]
+    assert req_id
     assert response.json() == {
         "error": {
             "status": 404,
             "message": "Not Found",
             "code": "not_found",
+            "request_id": req_id,
         }
     }
 
@@ -80,11 +83,14 @@ async def test_unhandled_exception_returns_safe_500() -> None:
         response = await client.get("/crash")
 
     assert response.status_code == 500
+    req_id = response.headers["x-request-id"]
+    assert req_id
     assert response.json() == {
         "error": {
             "status": 500,
             "message": "Internal Server Error",
             "code": "internal_server_error",
+            "request_id": req_id,
         }
     }
 

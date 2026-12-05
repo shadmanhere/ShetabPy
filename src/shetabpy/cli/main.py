@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tomllib
+import traceback
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
@@ -37,7 +38,7 @@ from shetabpy.deployment.adapters import (
     RuntimeProfile,
     load_compiled_app_from_path,
 )
-from shetabpy.exceptions import ShetabError
+from shetabpy.exceptions import CLIError, ShetabError
 from shetabpy.rendering.react.bundler import FRONTEND_EXTENSIONS, validate_react_references
 from shetabpy.rendering.react.types import ReactConfig
 from shetabpy.rendering.templates.compiler import (
@@ -61,7 +62,7 @@ def _resolve_scan_and_output(
     pyproject_scan, pyproject_output = load_pyproject_scan_config()
     scan_modules = tuple(scan_args) if scan_args else pyproject_scan
     if not scan_modules:
-        raise ShetabError(
+        raise CLIError(
             "No modules specified to scan. Pass --scan <module> or configure "
             "[tool.shetabpy].scan in pyproject.toml."
         )
@@ -69,7 +70,7 @@ def _resolve_scan_and_output(
     raw_output = output_arg if output_arg is not None else pyproject_output
     output_path = Path(raw_output)
     if output_path.is_absolute():
-        raise ShetabError("Output directory must be a project-relative path, not absolute.")
+        raise CLIError("Output directory must be a project-relative path, not absolute.")
     return (scan_modules, output_path)
 
 
@@ -213,11 +214,11 @@ def _cmd_generate_types(args: argparse.Namespace) -> int:
     scan_modules, default_dir = _resolve_scan_and_output(scan_arg)
     types_path = Path(output_arg) if output_arg is not None else default_dir / "types.ts"
     if types_path.is_absolute():
-        raise ShetabError("TypeScript output path must be a project-relative path, not absolute.")
+        raise CLIError("TypeScript output path must be a project-relative path, not absolute.")
 
     openapi_path = Path(openapi_arg) if openapi_arg is not None else default_dir / "openapi.json"
     if not no_openapi and openapi_path.is_absolute():
-        raise ShetabError("OpenAPI output path must be a project-relative path, not absolute.")
+        raise CLIError("OpenAPI output path must be a project-relative path, not absolute.")
 
     registry = build_registry(scan=scan_modules)
     types_path.parent.mkdir(parents=True, exist_ok=True)
@@ -328,9 +329,9 @@ def _cmd_start(args: argparse.Namespace) -> int:
         Path(compiled_arg) if compiled_arg is not None else Path(default_dir) / "compiled_app.py"
     )
     if compiled_path.is_absolute():
-        raise ShetabError("Compiled app path must be a project-relative path, not absolute.")
+        raise CLIError("Compiled app path must be a project-relative path, not absolute.")
     if not compiled_path.is_file():
-        raise ShetabError(
+        raise CLIError(
             f"Compiled artifact {compiled_path.as_posix()!r} not found. Run `shetabpy build` first."
         )
 
@@ -535,31 +536,31 @@ def _add_scaffold_target_args(cmd_parser: argparse.ArgumentParser) -> None:
 def _cmd_new(args: argparse.Namespace) -> int:
     raw_name: str = str(getattr(args, "name", "")).strip()
     if not raw_name or "/" in raw_name or "\\" in raw_name or Path(raw_name).is_absolute():
-        raise ShetabError(
+        raise CLIError(
             f"Project name {raw_name!r} must be a simple relative folder name without paths."
         )
     if raw_name in {".", ".."}:
-        raise ShetabError(f"Invalid project name {raw_name!r}.")
+        raise CLIError(f"Invalid project name {raw_name!r}.")
 
     raw_shetabpy_path: str | None = getattr(args, "shetabpy_path", None)
     uv_source_path: str | None = None
     if raw_shetabpy_path is not None:
         cleaned_source = raw_shetabpy_path.strip()
         if not cleaned_source or Path(cleaned_source).is_absolute():
-            raise ShetabError("ShetabPy source path must be a relative path, not absolute.")
+            raise CLIError("ShetabPy source path must be a relative path, not absolute.")
         uv_source_path = Path(cleaned_source).as_posix()
     elif _is_shetabpy_source_checkout(Path.cwd()):
         uv_source_path = ".."
 
     pkg_name = re.sub(r"[^a-zA-Z0-9_]", "_", raw_name).strip("_").lower()
     if not pkg_name or not pkg_name.isidentifier():
-        raise ShetabError(
+        raise CLIError(
             f"Project name {raw_name!r} cannot be converted to a valid Python package name."
         )
 
     project_dir = Path(raw_name)
     if project_dir.exists() and any(project_dir.iterdir()):
-        raise ShetabError(f"Target directory {raw_name!r} already exists and is not empty.")
+        raise CLIError(f"Target directory {raw_name!r} already exists and is not empty.")
 
     src_pkg_dir = project_dir / "src" / pkg_name
     src_pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -729,6 +730,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shetabpy",
         description="ShetabPy AOT compiler and developer CLI.",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show full tracebacks on CLI errors.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -952,12 +959,39 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """Execute the `shetabpy` CLI and return a process exit code."""
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+    verbose = bool(getattr(args, "verbose", False))
     handler = args.func
     try:
         return int(handler(args))
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
     except ShetabError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        if verbose:
+            traceback.print_exc(file=sys.stderr)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ImportError) as exc:
+        if verbose:
+            traceback.print_exc(file=sys.stderr)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        if verbose:
+            traceback.print_exc(file=sys.stderr)
+        else:
+            print(
+                f"error: unexpected {type(exc).__name__}: {exc} "
+                "(re-run with --verbose for traceback)",
+                file=sys.stderr,
+            )
         return 1
 
 

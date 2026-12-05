@@ -260,11 +260,20 @@ def get_auth_identity() -> AuthIdentity | None:
     return _current_auth_identity.get()
 
 
-def require_auth(scopes: Sequence[str] = ()) -> AuthIdentity:
+def require_auth(
+    scopes: Sequence[str] = (),
+    *,
+    www_authenticate: str = "Bearer",
+) -> AuthIdentity:
     """Verify an authenticated identity (and optional required scopes) is active."""
     identity = _current_auth_identity.get()
     if identity is None:
-        raise HTTPException(401, "Authentication required.", error_code="unauthorized")
+        raise HTTPException(
+            401,
+            "Authentication required.",
+            headers={"WWW-Authenticate": www_authenticate},
+            error_code="unauthorized",
+        )
     missing = [scope for scope in scopes if scope not in identity.scopes]
     if missing:
         raise HTTPException(

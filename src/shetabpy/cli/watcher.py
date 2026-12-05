@@ -167,7 +167,10 @@ class DevBuildWatcher:
 
     def _run_loop(self) -> None:
         while not self._stop_event.wait(self.poll_interval):
-            self.check_once()
+            try:
+                self.check_once()
+            except Exception as exc:
+                self._on_event(f"[shetabpy dev] watcher error: {exc}")
 
     def start(self) -> None:
         """Start the background watcher thread."""
