@@ -209,6 +209,8 @@ output_dir = ".shetab"
 | Command | Description |
 |---|---|
 | `shetabpy new <name>` | Scaffold a new project configured for `uv` and AOT builds |
+| `shetabpy generate module <name>` (`g mod`) | Scaffold a feature module (`model.py`, `repository.py`, `service.py`, `controller.py`) |
+| `shetabpy generate controller\|service\|repository\|model <name>` | Scaffold an individual layer file (short aliases: `g ctrl`, `svc`, `repo`) |
 | `shetabpy check --scan <mod>` | Validate routes, signatures, conflicts, and the DI graph without writing files |
 | `shetabpy routes --scan <mod> [--json]` | Display discovered routes and handler targets |
 | `shetabpy generate types --scan <mod>` | Emit `.shetab/types.ts` and `.shetab/openapi.json` |

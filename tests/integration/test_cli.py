@@ -405,3 +405,124 @@ def test_cli_new_generates_documented_env_example(
     assert db_cfg.pool_pre_ping is True
     assert db_cfg.use_null_pool is False
     assert db_cfg.auto_commit is False
+
+
+async def test_cli_generate_module_and_individual_files_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import re
+
+    import httpx
+
+    from shetabpy.deployment import load_compiled_app_from_path
+
+    monkeypatch.chdir(tmp_path)
+    assert main(["new", "shop-api"]) == 0
+    capsys.readouterr()
+
+    proj_dir = tmp_path / "shop-api"
+    monkeypatch.chdir(proj_dir)
+    monkeypatch.setattr(sys, "path", [str(proj_dir / "src"), *sys.path])
+
+    def _clear_shop_modules() -> None:
+        for mod_name in [
+            name for name in sys.modules if name == "shop_api" or name.startswith("shop_api.")
+        ]:
+            sys.modules.pop(mod_name, None)
+
+    _clear_shop_modules()
+    try:
+        # 1. Full module scaffolding via `g` alias.
+        assert main(["g", "module", "products"]) == 0
+        out = capsys.readouterr().out
+        assert "products/controller.py" in out
+
+        products_dir = proj_dir / "src" / "shop_api" / "products"
+        for filename in ("__init__.py", "model.py", "repository.py", "service.py", "controller.py"):
+            file_path = products_dir / filename
+            assert file_path.is_file()
+            assert not re.search(
+                r"(?:(?<![A-Za-z0-9_+.-])[A-Za-z]:(?:\\|/(?!/))|/Users/|/home/)",
+                file_path.read_text(encoding="utf-8"),
+            )
+
+        assert main(["check"]) == 0
+        assert main(["build"]) == 0
+        capsys.readouterr()
+
+        types_ts = (proj_dir / ".shetab" / "types.ts").read_text(encoding="utf-8")
+        assert "export interface ProductCreate" in types_ts
+        assert "export interface ProductUpdate" in types_ts
+        assert "export interface ProductOut" in types_ts
+
+        compiled_app = load_compiled_app_from_path(proj_dir / ".shetab" / "compiled_app.py")
+        async with (
+            compiled_app,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=compiled_app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            list_empty = await client.get("/products")
+            assert list_empty.status_code == 200
+            assert list_empty.json() == []
+
+            created = await client.post("/products", json={"name": "Keyboard"})
+            assert created.status_code == 201
+            assert created.json() == {"id": 1, "name": "Keyboard"}
+
+            fetched = await client.get("/products/1")
+            assert fetched.status_code == 200
+            assert fetched.json() == {"id": 1, "name": "Keyboard"}
+
+            updated = await client.put("/products/1", json={"name": "Mechanical Keyboard"})
+            assert updated.status_code == 200
+            assert updated.json() == {"id": 1, "name": "Mechanical Keyboard"}
+
+            deleted = await client.delete("/products/1")
+            assert deleted.status_code == 200
+            assert deleted.json() == {"deleted": True}
+
+            missing = await client.get("/products/1")
+            assert missing.status_code == 404
+
+        # 2. Incremental individual generation (model -> repository -> service -> controller).
+        assert main(["generate", "model", "orders"]) == 0
+        assert main(["generate", "repository", "orders"]) == 0
+        assert main(["generate", "service", "orders"]) == 0
+        assert main(["generate", "controller", "orders"]) == 0
+        capsys.readouterr()
+
+        # 3. Standalone individual files without siblings.
+        assert main(["g", "ctrl", "health-check"]) == 0
+        assert main(["g", "svc", "notifier"]) == 0
+        assert main(["g", "repo", "audit-log"]) == 0
+        assert main(["generate", "model", "settings"]) == 0
+        capsys.readouterr()
+
+        # 4. Nested module.
+        assert main(["g", "mod", "billing/invoices"]) == 0
+        capsys.readouterr()
+
+        # 5. Duplicate prevention without --force, and overwrite with --force.
+        assert main(["g", "ctrl", "health-check"]) == 1
+        assert "already exist" in capsys.readouterr().err
+        assert main(["g", "ctrl", "health-check", "--force"]) == 0
+        capsys.readouterr()
+
+        _clear_shop_modules()
+        assert main(["check"]) == 0
+        assert main(["build"]) == 0
+        capsys.readouterr()
+
+        assert main(["routes", "--json"]) == 0
+        routes_json = json.loads(capsys.readouterr().out)
+        paths = {entry["path"] for entry in routes_json}
+        assert "/products" in paths
+        assert "/orders" in paths
+        assert "/health-check" in paths
+        assert "/billing/invoices" in paths
+    finally:
+        _clear_shop_modules()

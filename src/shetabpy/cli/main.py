@@ -8,10 +8,11 @@ import os
 import re
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
 
+from shetabpy.cli.scaffold import ScaffoldComponent, generate_component, generate_module
 from shetabpy.cli.watcher import DevBuildWatcher
 from shetabpy.config import ShetabConfig
 from shetabpy.core.compiler import (
@@ -397,6 +398,66 @@ SHETAB_DB_AUTO_COMMIT=false
 """
 
 
+def _cmd_generate_module(args: argparse.Namespace) -> int:
+    name: str = str(getattr(args, "name", ""))
+    dir_arg: str | None = getattr(args, "dir", None)
+    package_arg: str | None = getattr(args, "package", None)
+    force = bool(getattr(args, "force", False))
+
+    result = generate_module(
+        name,
+        dir_arg=dir_arg,
+        package_arg=package_arg,
+        force=force,
+    )
+    created_list = ", ".join(p.as_posix() for p in result.created_files)
+    print(f"Generated module {name!r}: {created_list}")
+    return 0
+
+
+def _make_component_handler(kind: ScaffoldComponent) -> Callable[[argparse.Namespace], int]:
+    def _handler(args: argparse.Namespace) -> int:
+        name: str = str(getattr(args, "name", ""))
+        dir_arg: str | None = getattr(args, "dir", None)
+        package_arg: str | None = getattr(args, "package", None)
+        force = bool(getattr(args, "force", False))
+
+        result = generate_component(
+            kind,
+            name,
+            dir_arg=dir_arg,
+            package_arg=package_arg,
+            force=force,
+        )
+        created_list = ", ".join(p.as_posix() for p in result.created_files)
+        print(f"Generated {kind} {name!r}: {created_list}")
+        return 0
+
+    return _handler
+
+
+def _add_scaffold_target_args(cmd_parser: argparse.ArgumentParser) -> None:
+    cmd_parser.add_argument(
+        "name",
+        help="Feature/module name or slash-separated relative path (e.g. users, billing/invoices).",
+    )
+    cmd_parser.add_argument(
+        "--dir",
+        default=None,
+        help="Project-relative base directory override (e.g. src/my_app).",
+    )
+    cmd_parser.add_argument(
+        "--package",
+        default=None,
+        help="Target Python package name (defaults to [tool.shetabpy].scan[0]).",
+    )
+    cmd_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing generated files if present.",
+    )
+
+
 def _cmd_new(args: argparse.Namespace) -> int:
     raw_name: str = str(getattr(args, "name", "")).strip()
     if not raw_name or "/" in raw_name or "\\" in raw_name or Path(raw_name).is_absolute():
@@ -478,9 +539,12 @@ and optional `SHETAB_DB_*` database settings.
 ```bash
 uv sync
 uv run shetabpy dev
+uv run shetabpy generate module users
 uv run shetabpy build
 uv run shetabpy start
 ```
+
+Generate individual layer files with `shetabpy g controller|service|repository|model <name>`.
 """,
         encoding="utf-8",
     )
@@ -561,7 +625,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     generate_parser = subparsers.add_parser(
         "generate",
-        help="Generate static application artifacts.",
+        aliases=["g"],
+        help="Generate static artifacts, feature modules, or individual layer files.",
     )
     generate_subparsers = generate_parser.add_subparsers(dest="generate_target", required=True)
     gen_types_cmd = generate_subparsers.add_parser(
@@ -589,6 +654,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip emitting OpenAPI JSON.",
     )
     gen_types_cmd.set_defaults(func=_cmd_generate_types)
+
+    gen_module_cmd = generate_subparsers.add_parser(
+        "module",
+        aliases=["mod"],
+        help="Scaffold a feature module (model, repository, service, controller).",
+    )
+    _add_scaffold_target_args(gen_module_cmd)
+    gen_module_cmd.set_defaults(func=_cmd_generate_module)
+
+    component_specs: tuple[tuple[ScaffoldComponent, list[str], str], ...] = (
+        ("controller", ["ctrl"], "Scaffold an @Controller HTTP route file."),
+        ("service", ["svc"], "Scaffold an @Service business-logic file."),
+        ("repository", ["repo"], "Scaffold an @Service repository persistence file."),
+        ("model", [], "Scaffold a Pydantic DTO model file."),
+    )
+    for comp_kind, comp_aliases, comp_help in component_specs:
+        comp_cmd = generate_subparsers.add_parser(
+            comp_kind,
+            aliases=comp_aliases,
+            help=comp_help,
+        )
+        _add_scaffold_target_args(comp_cmd)
+        comp_cmd.set_defaults(func=_make_component_handler(comp_kind))
 
     dev_cmd = subparsers.add_parser(
         "dev",
