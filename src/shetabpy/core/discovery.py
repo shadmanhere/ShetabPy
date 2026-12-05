@@ -17,12 +17,25 @@ from typing import cast
 from shetabpy.di.providers import get_provider_metadata, get_service_metadata
 from shetabpy.exceptions import CompilationError
 from shetabpy.http.security import CORSConfig, SecurityHeadersConfig
+from shetabpy.rendering.images.types import (
+    DEFAULT_DEVICE_SIZES,
+    DEFAULT_FORMATS,
+    DEFAULT_IMAGE_SIZES,
+    ImageConfig,
+    ImageFormat,
+    RemoteImagePattern,
+)
+from shetabpy.rendering.react.types import ReactConfig
+from shetabpy.rendering.static import StaticMount
+from shetabpy.rendering.templates.engine import TemplateConfig
+from shetabpy.rendering.types import RenderingConfig
 from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.router import Router
 
 _SHETAB_DECORATOR_NAMES: frozenset[str] = frozenset(
     {
         "GET",
+        "HEAD",
         "POST",
         "PUT",
         "PATCH",
@@ -56,6 +69,11 @@ class AppBuildSettings:
     middlewares: tuple[MiddlewareRef, ...] = ()
     app_name: str | None = None
     max_request_body_bytes: int | None = None
+    rendering: RenderingConfig | None = None
+    static_mounts: tuple[StaticMount, ...] = ()
+    templates: TemplateConfig | None = None
+    react: ReactConfig | None = None
+    images: ImageConfig | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,12 +159,30 @@ def _extract_app_settings(
     app_name = app_name_raw if isinstance(app_name_raw, str) else None
     max_body_raw = getattr(cfg_obj, "max_request_body_bytes", None)
     max_body = max_body_raw if isinstance(max_body_raw, int) else None
+    rendering_raw = getattr(app_obj, "rendering_config", None)
+    rendering = (
+        rendering_raw
+        if isinstance(rendering_raw, RenderingConfig) and rendering_raw.default_mode is not None
+        else None
+    )
+    static_raw = cast("tuple[object, ...]", getattr(app_obj, "static_mounts", ()))
+    templates_raw = getattr(app_obj, "templates_config", None)
+    templates_cfg = templates_raw if isinstance(templates_raw, TemplateConfig) else None
+    react_raw = getattr(app_obj, "react_config", None)
+    react_cfg = react_raw if isinstance(react_raw, ReactConfig) else None
+    images_raw = getattr(app_obj, "images_config", None)
+    images_cfg = images_raw if isinstance(images_raw, ImageConfig) else None
     return AppBuildSettings(
         cors=cors,
         security_headers=security_headers,
         middlewares=tuple(mw_refs),
         app_name=app_name,
         max_request_body_bytes=max_body,
+        rendering=rendering,
+        static_mounts=tuple(m for m in static_raw if isinstance(m, StaticMount)),
+        templates=templates_cfg,
+        react=react_cfg,
+        images=images_cfg,
     )
 
 
@@ -357,3 +393,214 @@ def load_pyproject_scan_config(cwd: Path | None = None) -> tuple[tuple[str, ...]
         )
 
     return (scan, output_dir_raw)
+
+
+def _read_shetab_pyproject_table(cwd: Path | None = None) -> dict[str, object] | None:
+    base_dir = cwd if cwd is not None else Path.cwd()
+    pyproject_path = base_dir / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return None
+    try:
+        parsed = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise CompilationError(f"Failed to parse pyproject.toml: {exc}") from exc
+    tool_raw = parsed.get("tool")
+    if not isinstance(tool_raw, dict):
+        return None
+    shetab_raw = cast("dict[str, object]", tool_raw).get("shetabpy")
+    if not isinstance(shetab_raw, dict):
+        return None
+    return cast("dict[str, object]", shetab_raw)
+
+
+def load_pyproject_templates_config(cwd: Path | None = None) -> TemplateConfig | None:
+    """Load [tool.shetabpy.templates] settings from pyproject.toml if present."""
+    shetab_cfg = _read_shetab_pyproject_table(cwd)
+    if shetab_cfg is None:
+        return None
+    tpl_raw = shetab_cfg.get("templates")
+    if not isinstance(tpl_raw, dict):
+        return None
+    tpl_cfg = cast("dict[str, object]", tpl_raw)
+
+    dirs_raw = tpl_cfg.get("directories", ["templates"])
+    if not isinstance(dirs_raw, list) or not all(
+        isinstance(item, str) for item in cast("list[object]", dirs_raw)
+    ):
+        raise CompilationError(
+            "[tool.shetabpy.templates].directories in pyproject.toml must be a list of strings."
+        )
+    directories = tuple(cast("list[str]", dirs_raw))
+    autoescape = tpl_cfg.get("autoescape", True)
+    strict_undefined = tpl_cfg.get("strict_undefined", False)
+    auto_reload = tpl_cfg.get("auto_reload", None)
+    if not isinstance(autoescape, bool):
+        raise CompilationError("[tool.shetabpy.templates].autoescape must be a boolean.")
+    if not isinstance(strict_undefined, bool):
+        raise CompilationError("[tool.shetabpy.templates].strict_undefined must be a boolean.")
+    if auto_reload is not None and not isinstance(auto_reload, bool):
+        raise CompilationError("[tool.shetabpy.templates].auto_reload must be a boolean.")
+    return TemplateConfig(
+        directories=directories,
+        autoescape=autoescape,
+        strict_undefined=strict_undefined,
+        auto_reload=auto_reload,
+    )
+
+
+def load_pyproject_react_config(cwd: Path | None = None) -> ReactConfig | None:
+    """Load [tool.shetabpy.react] settings from pyproject.toml if present."""
+    shetab_cfg = _read_shetab_pyproject_table(cwd)
+    if shetab_cfg is None:
+        return None
+    react_raw = shetab_cfg.get("react")
+    if not isinstance(react_raw, dict):
+        return None
+    rc = cast("dict[str, object]", react_raw)
+
+    def _str(key: str, default: str) -> str:
+        val = rc.get(key, default)
+        if not isinstance(val, str) or not val.strip():
+            raise CompilationError(f"[tool.shetabpy.react].{key} must be a non-empty string.")
+        return val
+
+    workers_raw = rc.get("ssr_workers", 1)
+    if not isinstance(workers_raw, int) or isinstance(workers_raw, bool) or workers_raw < 1:
+        raise CompilationError("[tool.shetabpy.react].ssr_workers must be a positive integer.")
+    timeout_raw = rc.get("ssr_timeout_seconds", 5.0)
+    if (
+        not isinstance(timeout_raw, (int, float))
+        or isinstance(timeout_raw, bool)
+        or timeout_raw <= 0
+    ):
+        raise CompilationError(
+            "[tool.shetabpy.react].ssr_timeout_seconds must be a positive number."
+        )
+
+    file_routing = rc.get("file_routing", False)
+    if not isinstance(file_routing, bool):
+        raise CompilationError("[tool.shetabpy.react].file_routing must be a boolean.")
+    router = rc.get("router", True)
+    if not isinstance(router, bool):
+        raise CompilationError("[tool.shetabpy.react].router must be a boolean.")
+    route_prefix = rc.get("route_prefix", "")
+    if not isinstance(route_prefix, str):
+        raise CompilationError("[tool.shetabpy.react].route_prefix must be a string.")
+
+    return ReactConfig(
+        frontend_dir=_str("frontend_dir", "frontend"),
+        pages_dir=_str("pages_dir", "frontend/pages"),
+        assets_url_prefix=_str("assets_url_prefix", "/_shetab/assets"),
+        assets_dir=_str("assets_dir", ".shetab/assets"),
+        ssr_dir=_str("ssr_dir", ".shetab/ssr"),
+        ssr_workers=workers_raw,
+        ssr_timeout_seconds=float(timeout_raw),
+        node_executable=_str("node_executable", "node"),
+        title=_str("title", "ShetabPy App"),
+        file_routing=file_routing,
+        router=router,
+        route_prefix=route_prefix,
+    )
+
+
+def load_pyproject_images_config(cwd: Path | None = None) -> ImageConfig | None:
+    """Load [tool.shetabpy.images] settings from pyproject.toml if present."""
+    shetab_cfg = _read_shetab_pyproject_table(cwd)
+    if shetab_cfg is None:
+        return None
+    img_raw = shetab_cfg.get("images")
+    if not isinstance(img_raw, dict):
+        return None
+    ic = cast("dict[str, object]", img_raw)
+
+    endpoint = ic.get("endpoint", "/_shetab/image")
+    if not isinstance(endpoint, str):
+        raise CompilationError("[tool.shetabpy.images].endpoint must be a string.")
+
+    dirs_raw = ic.get("source_dirs", ["public"])
+    if not isinstance(dirs_raw, list) or not all(
+        isinstance(item, str) for item in cast("list[object]", dirs_raw)
+    ):
+        raise CompilationError("[tool.shetabpy.images].source_dirs must be a list of strings.")
+    source_dirs = tuple(cast("list[str]", dirs_raw))
+
+    cache_dir = ic.get("cache_dir", ".shetab/cache/images")
+    if not isinstance(cache_dir, str):
+        raise CompilationError("[tool.shetabpy.images].cache_dir must be a string.")
+
+    def _int_tuple(key: str, default: tuple[int, ...]) -> tuple[int, ...]:
+        raw_val = ic.get(key)
+        if raw_val is None:
+            return default
+        if not isinstance(raw_val, list) or not all(
+            isinstance(x, int) and not isinstance(x, bool) for x in cast("list[object]", raw_val)
+        ):
+            raise CompilationError(f"[tool.shetabpy.images].{key} must be a list of integers.")
+        return tuple(cast("list[int]", raw_val))
+
+    formats_raw = ic.get("formats")
+    if formats_raw is None:
+        formats: tuple[ImageFormat, ...] = DEFAULT_FORMATS
+    elif isinstance(formats_raw, list) and all(
+        item in ("image/avif", "image/webp") for item in cast("list[object]", formats_raw)
+    ):
+        formats = tuple(cast("list[ImageFormat]", formats_raw))
+    else:
+        raise CompilationError(
+            "[tool.shetabpy.images].formats must be a list of 'image/avif' / 'image/webp'."
+        )
+
+    default_quality = ic.get("default_quality", 75)
+    if not isinstance(default_quality, int) or isinstance(default_quality, bool):
+        raise CompilationError("[tool.shetabpy.images].default_quality must be an integer.")
+
+    minimum_cache_ttl = ic.get("minimum_cache_ttl", 60)
+    if not isinstance(minimum_cache_ttl, int) or isinstance(minimum_cache_ttl, bool):
+        raise CompilationError("[tool.shetabpy.images].minimum_cache_ttl must be an integer.")
+
+    dangerously_allow_svg = ic.get("dangerously_allow_svg", False)
+    if not isinstance(dangerously_allow_svg, bool):
+        raise CompilationError("[tool.shetabpy.images].dangerously_allow_svg must be a boolean.")
+
+    unoptimized = ic.get("unoptimized", False)
+    if not isinstance(unoptimized, bool):
+        raise CompilationError("[tool.shetabpy.images].unoptimized must be a boolean.")
+
+    patterns_raw = ic.get("remote_patterns", [])
+    remote_patterns: list[RemoteImagePattern] = []
+    if not isinstance(patterns_raw, list):
+        raise CompilationError("[tool.shetabpy.images].remote_patterns must be a list of tables.")
+    for item in cast("list[object]", patterns_raw):
+        if not isinstance(item, dict):
+            raise CompilationError("[tool.shetabpy.images].remote_patterns entries must be tables.")
+        p = cast("dict[str, object]", item)
+        proto = p.get("protocol", "https")
+        hostname = p.get("hostname")
+        port = p.get("port", "")
+        pathname = p.get("pathname", "/**")
+        if proto not in ("http", "https") or not isinstance(hostname, str):
+            raise CompilationError("[tool.shetabpy.images].remote_patterns entry is invalid.")
+        if not isinstance(port, str) or not isinstance(pathname, str):
+            raise CompilationError("[tool.shetabpy.images].remote_patterns entry is invalid.")
+        remote_patterns.append(
+            RemoteImagePattern(
+                protocol="http" if proto == "http" else "https",
+                hostname=hostname,
+                port=port,
+                pathname=pathname,
+            )
+        )
+
+    return ImageConfig(
+        endpoint=endpoint,
+        source_dirs=source_dirs,
+        cache_dir=cache_dir,
+        device_sizes=_int_tuple("device_sizes", DEFAULT_DEVICE_SIZES),
+        image_sizes=_int_tuple("image_sizes", DEFAULT_IMAGE_SIZES),
+        formats=formats,
+        default_quality=default_quality,
+        minimum_cache_ttl=minimum_cache_ttl,
+        dangerously_allow_svg=dangerously_allow_svg,
+        remote_patterns=tuple(remote_patterns),
+        unoptimized=unoptimized,
+    )

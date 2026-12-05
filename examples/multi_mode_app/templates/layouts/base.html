@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ app_name }}{% endblock %}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; color: #111827; }
+    nav a { margin-right: 1rem; color: #2563eb; text-decoration: none; font-weight: 500; }
+    main { margin-top: 1.5rem; }
+  </style>
+</head>
+<body>
+  {% include "components/navbar.html" %}
+  <main>{% block content %}{% endblock %}</main>
+</body>
+</html>

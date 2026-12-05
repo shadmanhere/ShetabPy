@@ -14,8 +14,10 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from shetabpy.core.metadata import ParamSpec, RouteDefinition
+from shetabpy.core.metadata import HTML_RENDER_MODES, ParamSpec, RouteDefinition
 from shetabpy.http.response import Response
+from shetabpy.rendering.html import SafeHTML
+from shetabpy.rendering.types import RenderResult
 from shetabpy.routing.registry import RouteRegistry
 
 _TS_STRING_TYPES: frozenset[type[object]] = frozenset(
@@ -27,7 +29,13 @@ _TS_MAP_ORIGINS: frozenset[object] = frozenset({dict, Mapping})
 
 
 def _is_response_type(annotation: object) -> bool:
-    return isinstance(annotation, type) and issubclass(annotation, Response)
+    if isinstance(annotation, type) and issubclass(annotation, (Response, SafeHTML, RenderResult)):
+        return True
+    origin = get_origin(annotation)
+    if origin in (Union, UnionType):
+        args = get_args(annotation)
+        return bool(args) and all(_is_response_type(arg) for arg in args)
+    return False
 
 
 def _is_valid_ts_identifier(name: str) -> bool:
@@ -98,8 +106,8 @@ def annotation_to_ts(annotation: object) -> str:
             return "unknown[]"
         if annotation is dict:
             return "Record<string, unknown>"
-        if issubclass(annotation, Response):
-            return "unknown"
+        if issubclass(annotation, (Response, SafeHTML, RenderResult)):
+            return "string" if issubclass(annotation, SafeHTML) else "unknown"
         return "unknown"
 
     if origin in _TS_ARRAY_ORIGINS:
@@ -258,8 +266,8 @@ def _render_route_response_ts(route_def: RouteDefinition) -> str:
 
 
 def render_api_routes_interface(registry: RouteRegistry) -> str:
-    """Render an export interface ApiRoutes mapping route keys to typed contracts."""
-    routes = registry.freeze()
+    """Render an export interface ApiRoutes mapping API route keys to typed contracts."""
+    routes = [r for r in registry.freeze() if r.render_mode not in HTML_RENDER_MODES]
     lines = ["export interface ApiRoutes {"]
     for route_def in routes:
         route_key = json.dumps(f"{route_def.method} {route_def.normalized_path}")
@@ -311,7 +319,9 @@ def render_typescript_definitions(
     for model_cls in sorted_models:
         sections.append(render_interface(model_cls))
 
-    if registry is not None and registry.freeze():
-        sections.append(render_api_routes_interface(registry))
+    if registry is not None:
+        api_routes = [r for r in registry.freeze() if r.render_mode not in HTML_RENDER_MODES]
+        if api_routes:
+            sections.append(render_api_routes_interface(registry))
 
     return "\n\n".join(sections) + "\n"

@@ -17,6 +17,10 @@ class LifecycleError(ShetabError):
     """Raised when application startup or shutdown lifecycle hooks fail."""
 
 
+class RenderError(ShetabError):
+    """Raised when route rendering receives an invalid result or fails."""
+
+
 class CompilationError(ShetabError):
     """Base exception for build-time / AOT compilation errors."""
 
