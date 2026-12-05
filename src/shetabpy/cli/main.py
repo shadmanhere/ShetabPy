@@ -12,7 +12,13 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
 
+from shetabpy import __version__
 from shetabpy.cli.scaffold import ScaffoldComponent, generate_component, generate_module
+from shetabpy.cli.skills import (
+    DEFAULT_SKILLS_DIR,
+    inspect_skills_status,
+    install_or_update_skills,
+)
 from shetabpy.cli.watcher import DevBuildWatcher
 from shetabpy.config import ShetabConfig
 from shetabpy.core.compiler import (
@@ -550,6 +556,15 @@ Generate individual layer files with `shetabpy g controller|service|repository|m
 
 This project includes a sample `items` feature module under `src/{pkg_name}/items/`
 (`model.py`, `repository.py`, `service.py`, `controller.py`) exposing `/items` CRUD endpoints.
+
+## AI Skills
+
+Versioned AI agent skills for ShetabPy v{__version__} live in `.agents/skills/shetabpy/`.
+After upgrading `shetabpy`, refresh them with:
+
+```bash
+uv run shetabpy skills update
+```
 """,
         encoding="utf-8",
     )
@@ -573,8 +588,71 @@ app = Shetab(scan=["{pkg_name}"])
         encoding="utf-8",
     )
     generate_module("items", cwd=project_dir, package_arg=pkg_name)
+    if not bool(getattr(args, "no_skills", False)):
+        install_or_update_skills(cwd=project_dir)
 
     print(f"Created ShetabPy project at {project_dir.as_posix()}")
+    return 0
+
+
+def _cmd_skills_status(args: argparse.Namespace) -> int:
+    dir_arg: str | None = getattr(args, "dir", None)
+    check = bool(getattr(args, "check", False))
+    status = inspect_skills_status(dir_arg=dir_arg)
+    installed = f"v{status.installed_version}" if status.installed_version else "none"
+    print(
+        f"ShetabPy AI skills status: {status.state} "
+        f"(installed={installed}, target=v{status.target_version}, "
+        f"dir={status.skills_dir.as_posix()})"
+    )
+    if status.missing_files:
+        missing_str = ", ".join(p.as_posix() for p in status.missing_files)
+        print(f"Missing files: {missing_str}")
+    if status.modified_files:
+        modified_str = ", ".join(p.as_posix() for p in status.modified_files)
+        print(f"Modified files: {modified_str}")
+    if check and status.state != "up_to_date":
+        return 1
+    return 0
+
+
+def _cmd_skills_update(args: argparse.Namespace) -> int:
+    dir_arg: str | None = getattr(args, "dir", None)
+    force = bool(getattr(args, "force", False))
+    check = bool(getattr(args, "check", False))
+
+    if check:
+        status = inspect_skills_status(dir_arg=dir_arg)
+        if status.state == "up_to_date":
+            print(
+                f"ShetabPy AI skills are up to date (v{status.target_version}) "
+                f"at {status.skills_dir.as_posix()}."
+            )
+            return 0
+        installed = f"v{status.installed_version}" if status.installed_version else "none"
+        print(
+            f"ShetabPy AI skills are {status.state} at {status.skills_dir.as_posix()} "
+            f"(installed={installed}, target=v{status.target_version}). "
+            "Run `shetabpy skills update` to refresh."
+        )
+        return 1
+
+    result = install_or_update_skills(dir_arg=dir_arg, force=force)
+    if result.action == "up_to_date":
+        print(
+            f"ShetabPy AI skills are already up to date (v{result.current_version}) "
+            f"at {result.skills_dir.as_posix()}."
+        )
+    elif result.action == "installed":
+        print(
+            f"Installed ShetabPy v{result.current_version} AI skills "
+            f"at {result.skills_dir.as_posix()}."
+        )
+    else:
+        print(
+            f"Updated ShetabPy AI skills from v{result.previous_version} to "
+            f"v{result.current_version} at {result.skills_dir.as_posix()}."
+        )
     return 0
 
 
@@ -744,7 +822,55 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Relative path to a local ShetabPy checkout for `[tool.uv.sources]`.",
     )
+    new_cmd.add_argument(
+        "--no-skills",
+        action="store_true",
+        help="Skip generating versioned AI agent skills under .agents/skills/.",
+    )
     new_cmd.set_defaults(func=_cmd_new)
+
+    skills_parser = subparsers.add_parser(
+        "skills",
+        help="Inspect or update versioned ShetabPy AI agent skills.",
+    )
+    skills_subparsers = skills_parser.add_subparsers(dest="skills_action", required=True)
+
+    skills_status_cmd = skills_subparsers.add_parser(
+        "status",
+        help="Check whether project AI skills match the installed ShetabPy version.",
+    )
+    skills_status_cmd.add_argument(
+        "--dir",
+        default=None,
+        help=f"Project-relative skills directory (default: {DEFAULT_SKILLS_DIR}).",
+    )
+    skills_status_cmd.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit with status 1 if skills are missing, outdated, or modified.",
+    )
+    skills_status_cmd.set_defaults(func=_cmd_skills_status)
+
+    skills_update_cmd = skills_subparsers.add_parser(
+        "update",
+        help="Install or update versioned ShetabPy AI skills in a project.",
+    )
+    skills_update_cmd.add_argument(
+        "--dir",
+        default=None,
+        help=f"Project-relative skills directory (default: {DEFAULT_SKILLS_DIR}).",
+    )
+    skills_update_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite locally modified or unmanaged skill files.",
+    )
+    skills_update_cmd.add_argument(
+        "--check",
+        action="store_true",
+        help="Check if skills need updating without modifying files (exit 1 if outdated).",
+    )
+    skills_update_cmd.set_defaults(func=_cmd_skills_update)
 
     return parser
 

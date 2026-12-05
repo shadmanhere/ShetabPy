@@ -284,6 +284,8 @@ def test_cli_dev_start_and_new_commands(
     assert (proj_dir / "pyproject.toml").is_file()
     assert (proj_dir / ".env.example").is_file()
     assert (proj_dir / "src" / "demo_api" / "routes.py").is_file()
+    assert (proj_dir / ".agents" / "skills" / "shetabpy" / "SKILL.md").is_file()
+    assert (proj_dir / ".agents" / "skills" / ".shetabpy-skills.json").is_file()
     for filename in ("__init__.py", "model.py", "repository.py", "service.py", "controller.py"):
         assert (proj_dir / "src" / "demo_api" / "items" / filename).is_file()
     for file_path in proj_dir.rglob("*"):
@@ -539,3 +541,65 @@ async def test_cli_generate_module_and_individual_files_end_to_end(
         assert "/billing/invoices" in paths
     finally:
         _clear_shop_modules()
+
+
+def test_cli_skills_new_and_update_old_scaffold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from shetabpy import __version__
+
+    monkeypatch.chdir(tmp_path)
+
+    # 1. `shetabpy new` installs version-matched AI skills by default.
+    assert main(["new", "with-skills"]) == 0
+    capsys.readouterr()
+    with_skills_dir = tmp_path / "with-skills"
+    assert (with_skills_dir / ".agents" / "skills" / "shetabpy" / "SKILL.md").is_file()
+    monkeypatch.chdir(with_skills_dir)
+    assert main(["skills", "status", "--check"]) == 0
+    assert main(["skills", "update", "--check"]) == 0
+    capsys.readouterr()
+
+    # 2. Simulate an older scaffold without AI skills (`--no-skills`).
+    monkeypatch.chdir(tmp_path)
+    assert main(["new", "legacy-api", "--no-skills"]) == 0
+    capsys.readouterr()
+    legacy_dir = tmp_path / "legacy-api"
+    assert not (legacy_dir / ".agents").exists()
+
+    monkeypatch.chdir(legacy_dir)
+    assert main(["skills", "status", "--check"]) == 1
+    assert "missing" in capsys.readouterr().out
+    assert main(["skills", "update", "--check"]) == 1
+    capsys.readouterr()
+
+    # Running `shetabpy skills update` installs skills into the old scaffold.
+    assert main(["skills", "update"]) == 0
+    assert "Installed ShetabPy" in capsys.readouterr().out
+    assert (legacy_dir / ".agents" / "skills" / "shetabpy" / "SKILL.md").is_file()
+    assert main(["skills", "status", "--check"]) == 0
+    capsys.readouterr()
+
+    # 3. Simulate an outdated version in the manifest after framework upgrade.
+    manifest_path = legacy_dir / ".agents" / "skills" / ".shetabpy-skills.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["shetabpy_version"] = "0.0.9"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    assert main(["skills", "status", "--check"]) == 1
+    assert "outdated" in capsys.readouterr().out
+    assert main(["skills", "update"]) == 0
+    assert f"to v{__version__}" in capsys.readouterr().out
+    assert main(["skills", "status", "--check"]) == 0
+    capsys.readouterr()
+
+    # 4. Local edits are protected unless --force is passed.
+    skill_md = legacy_dir / ".agents" / "skills" / "shetabpy" / "SKILL.md"
+    skill_md.write_text("# custom local edit\n", encoding="utf-8")
+    assert main(["skills", "update"]) == 1
+    assert "locally modified" in capsys.readouterr().err
+    assert main(["skills", "update", "--force"]) == 0
+    capsys.readouterr()
+    assert f'framework_version: "{__version__}"' in skill_md.read_text(encoding="utf-8")
