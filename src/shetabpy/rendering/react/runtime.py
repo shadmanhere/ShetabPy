@@ -159,13 +159,20 @@ class NodeSSRWorker:
         raw_pid = resp.get("pid")
         return raw_pid if isinstance(raw_pid, int) else self.pid
 
-    async def render(self, component: str, props: Mapping[str, object]) -> str:
+    async def render(
+        self,
+        component: str,
+        props: Mapping[str, object],
+        *,
+        location: str = "/",
+    ) -> str:
         """Render *component* with *props* on the persistent Node.js worker."""
         resp = await self._send_rpc(
             {
                 "type": "render",
                 "component": component,
                 "props": dict(props),
+                "location": location,
             }
         )
         html_out = resp.get("html")
@@ -229,9 +236,15 @@ class NodeSSRPool:
         self._cursor += 1
         return self._workers[idx]
 
-    async def render(self, component: str, props: Mapping[str, object]) -> str:
+    async def render(
+        self,
+        component: str,
+        props: Mapping[str, object],
+        *,
+        location: str = "/",
+    ) -> str:
         """Render *component* with *props* using the next worker in the pool."""
-        return await self._next_worker().render(component, props)
+        return await self._next_worker().render(component, props, location=location)
 
 
 __all__ = ["NodeSSRPool", "NodeSSRWorker"]

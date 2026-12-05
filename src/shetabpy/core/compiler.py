@@ -53,6 +53,13 @@ from shetabpy.rendering.react.bundler import (
     extract_static_react_references,
     validate_react_references,
 )
+from shetabpy.rendering.react.routing import (
+    FileRoutingManifest,
+    build_file_route_handlers,
+    discover_file_routes,
+    filter_unshadowed_file_routes,
+    get_file_route_marker,
+)
 from shetabpy.rendering.react.ssg import SSGPageRecord, generate_static_pages
 from shetabpy.rendering.react.types import ReactConfig
 from shetabpy.rendering.registry import RenderRegistry
@@ -193,6 +200,7 @@ def _populate_registry(
     controllers: Sequence[type[object]] = (),
     routers: Sequence[Router] = (),
     discovered: DiscoveryResult | None = None,
+    freeze: bool = True,
 ) -> None:
     all_functions: list[Callable[..., object]] = list(functions)
     all_controllers: list[type[object]] = list(controllers)
@@ -215,7 +223,8 @@ def _populate_registry(
     for router in all_routers:
         r_mod, r_name = router_origin_map.get(id(router), (None, None))
         registry.add_router(router, router_module=r_mod, router_name=r_name)
-    registry.freeze()
+    if freeze:
+        registry.freeze()
 
 
 def build_registry(
@@ -303,6 +312,7 @@ def build_application_bundle(
     services: Sequence[type[object]] = (),
     providers: Sequence[Callable[..., object]] = (),
     config: ShetabConfig | None = None,
+    react_config: ReactConfig | None = None,
 ) -> ApplicationBundle:
     """Discover routes, DI graph, and app-level HTTP/security settings in one pass."""
     discovered = discover_from_modules(scan) if scan else None
@@ -313,7 +323,28 @@ def build_application_bundle(
         controllers=controllers,
         routers=routers,
         discovered=discovered,
+        freeze=False,
     )
+    app_settings = discovered.app_settings if discovered is not None else None
+    effective_react = (
+        react_config
+        or (app_settings.react if app_settings is not None else None)
+        or load_pyproject_react_config()
+    )
+    if effective_react is not None and effective_react.file_routing:
+        file_manifest = discover_file_routes(
+            effective_react.pages_dir,
+            route_prefix=effective_react.route_prefix,
+        )
+        unshadowed = filter_unshadowed_file_routes(file_manifest, registry.routes)
+        if unshadowed:
+            _populate_registry(
+                registry,
+                functions=build_file_route_handlers(unshadowed),
+                freeze=False,
+            )
+    registry.freeze()
+
     di_graph = build_di_graph(
         registry,
         services=services,
@@ -321,7 +352,6 @@ def build_application_bundle(
         config=config,
         discovered=discovered,
     )
-    app_settings = discovered.app_settings if discovered is not None else None
     return ApplicationBundle(registry=registry, di_graph=di_graph, app_settings=app_settings)
 
 
@@ -334,6 +364,7 @@ def build_application_components(
     services: Sequence[type[object]] = (),
     providers: Sequence[Callable[..., object]] = (),
     config: ShetabConfig | None = None,
+    react_config: ReactConfig | None = None,
 ) -> tuple[RouteRegistry, DependencyGraph]:
     """Perform single-pass discovery and build validated RouteRegistry + DependencyGraph."""
     bundle = build_application_bundle(
@@ -344,6 +375,7 @@ def build_application_components(
         services=services,
         providers=providers,
         config=config,
+        react_config=react_config,
     )
     return (bundle.registry, bundle.di_graph)
 
@@ -1247,11 +1279,13 @@ def render_compiled_app_source(
             "from shetabpy.rendering.templates.engine import JinjaTemplateEngine, TemplateConfig"
         )
     if resolved_react is not None and has_runtime_react:
+        has_file_routes = any(get_file_route_marker(r.handler) is not None for r in routes)
+        react_types_import = "React, ReactConfig" if has_file_routes else "ReactConfig"
         lines.extend(
             [
                 "from shetabpy.rendering.react.renderer import ReactRenderer",
                 "from shetabpy.rendering.react.runtime import NodeSSRPool",
-                "from shetabpy.rendering.react.types import ReactConfig",
+                f"from shetabpy.rendering.react.types import {react_types_import}",
             ]
         )
     if has_dynamic_ssg_routes:
@@ -1320,6 +1354,34 @@ def render_compiled_app_source(
     for idx, route_def in enumerate(routes):
         effective_mode = effective_modes[idx]
         if effective_mode == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes:
+            continue
+        file_route_marker = get_file_route_marker(route_def.handler)
+        if file_route_marker is not None:
+            fn_name = f"_route_{idx}"
+            outer_indent = "" if not has_di else "    "
+            inner_indent = "    " if not has_di else "        "
+            handler_lines.extend(
+                [
+                    f"{outer_indent}async def {fn_name}(",
+                    f"{inner_indent}scope: HTTPScope,",
+                    f"{inner_indent}receive: Receive,",
+                    f"{inner_indent}send: Send,",
+                    f"{inner_indent}path_params: dict[str, str],",
+                    f"{outer_indent}) -> None:",
+                    f"{inner_indent}set_active_render_mode('react')",
+                    f"{inner_indent}_req = Request(scope, receive, path_params=path_params)",
+                    (
+                        f"{inner_indent}await _REACT_RENDERER.render("
+                        f"React({file_route_marker.component!r}, "
+                        f"props={{'params': path_params, 'query': dict(_req.query_params)}}), "
+                        f"scope=scope, receive=receive, send=send, status_code=200)"
+                    ),
+                    "",
+                ]
+            )
+            matcher_lines.append(
+                f"{outer_indent}matcher.add('GET', {route_def.normalized_path!r}, {fn_name})"
+            )
             continue
         is_python_html_route = effective_mode == "python"
         is_template_route = effective_mode == "template"
@@ -1894,6 +1956,9 @@ def render_compiled_app_source(
                 f"    ssr_timeout_seconds={resolved_react.ssr_timeout_seconds!r},",
                 f"    node_executable={resolved_react.node_executable!r},",
                 f"    title={resolved_react.title!r},",
+                f"    file_routing={resolved_react.file_routing!r},",
+                f"    router={resolved_react.router!r},",
+                f"    route_prefix={resolved_react.route_prefix!r},",
                 ")",
                 "_REACT_POOL = NodeSSRPool(_DEFAULT_REACT)",
                 "_REACT_RENDERER = ReactRenderer(_DEFAULT_REACT, pool=_REACT_POOL)",
@@ -2117,6 +2182,7 @@ def render_manifest_json(
     di_graph: DependencyGraph | None = None,
     templates: Sequence[str] = (),
     react_pages: Sequence[str] = (),
+    file_routes: Sequence[dict[str, object]] = (),
     ssg_pages: Sequence[SSGPageRecord] = (),
 ) -> str:
     """Render deterministic static route and DI manifest JSON using relative paths only."""
@@ -2162,6 +2228,8 @@ def render_manifest_json(
         payload["templates"] = list(templates)
     if react_pages:
         payload["react_pages"] = list(react_pages)
+    if file_routes:
+        payload["file_routes"] = list(file_routes)
     if ssg_pages:
         payload["ssg_pages"] = [
             {
@@ -2225,19 +2293,22 @@ def build_compiled_artifacts(
             discovered_templates = precompile_templates(resolved_tpl, compiled_tpl_path)
             compiled_tpl_dir_str = compiled_tpl_path.as_posix()
 
+    pyproject_react = load_pyproject_react_config()
     has_react = (
         any((r.render_mode or default_mode) == "react" for r in routes)
         or react_config is not None
         or (app_settings is not None and app_settings.react is not None)
+        or (pyproject_react is not None and pyproject_react.file_routing)
         or bool(extract_static_react_references(routes))
     )
     resolved_react: ReactConfig | None = None
     discovered_react_pages: tuple[str, ...] = ()
+    file_routes_payload: tuple[dict[str, object], ...] = ()
     if has_react:
         base_react = (
             react_config
             or (app_settings.react if app_settings is not None else None)
-            or load_pyproject_react_config()
+            or pyproject_react
             or ReactConfig()
         )
         assets_dir_str = (
@@ -2260,7 +2331,38 @@ def build_compiled_artifacts(
             ssr_timeout_seconds=base_react.ssr_timeout_seconds,
             node_executable=base_react.node_executable,
             title=base_react.title,
+            file_routing=base_react.file_routing,
+            router=base_react.router,
+            route_prefix=base_react.route_prefix,
         )
+        file_routes_payload = ()
+        if resolved_react.file_routing:
+            file_manifest: FileRoutingManifest = discover_file_routes(
+                resolved_react.pages_dir,
+                route_prefix=resolved_react.route_prefix,
+            )
+            file_routes_payload = tuple(
+                {
+                    "path": fr.shetab_path,
+                    "react_router_path": fr.react_router_path,
+                    "component": fr.component,
+                    "layouts": list(fr.layouts),
+                }
+                for fr in file_manifest.routes
+            )
+            if not any(get_file_route_marker(r.handler) is not None for r in routes):
+                unshadowed = filter_unshadowed_file_routes(file_manifest, routes)
+                if unshadowed:
+                    if registry.is_frozen:
+                        expanded = RouteRegistry()
+                        for existing_route in routes:
+                            expanded.register(existing_route)
+                        registry = expanded
+                    _populate_registry(
+                        registry,
+                        functions=build_file_route_handlers(unshadowed),
+                    )
+                    routes = registry.freeze()
         pages_map = validate_react_references(routes, resolved_react)
         discovered_react_pages = tuple(sorted(pages_map.keys()))
         if build_frontend and pages_map:
@@ -2294,6 +2396,7 @@ def build_compiled_artifacts(
         di_graph=di_graph,
         templates=discovered_templates,
         react_pages=discovered_react_pages,
+        file_routes=file_routes_payload,
         ssg_pages=ssg_records,
     )
     types_source = render_typescript_definitions(registry)

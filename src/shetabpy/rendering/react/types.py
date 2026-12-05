@@ -25,6 +25,9 @@ class ReactConfig:
     ssr_timeout_seconds: float = 5.0
     node_executable: str = "node"
     title: str = "ShetabPy App"
+    file_routing: bool = False
+    router: bool = True
+    route_prefix: str = ""
 
     def __post_init__(self) -> None:
         for field_name, val in (
@@ -38,6 +41,8 @@ class ReactConfig:
                 raise ConfigurationError(f"ReactConfig.{field_name} must not be empty.")
         if not self.assets_url_prefix.startswith("/"):
             raise ConfigurationError("ReactConfig.assets_url_prefix must start with '/'.")
+        if self.route_prefix and not self.route_prefix.startswith("/"):
+            raise ConfigurationError("ReactConfig.route_prefix must start with '/' when set.")
         if self.ssr_workers < 1:
             raise ConfigurationError("ReactConfig.ssr_workers must be at least 1.")
         if self.ssr_timeout_seconds <= 0:

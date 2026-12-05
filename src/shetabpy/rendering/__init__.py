@@ -16,6 +16,8 @@ from shetabpy.rendering.react import (
     AssetEntry,
     AssetManifest,
     DynamicSSGEngine,
+    FileRoute,
+    FileRoutingManifest,
     FrontendBuildResult,
     FrontendBundler,
     NodeSSRPool,
@@ -24,6 +26,7 @@ from shetabpy.rendering.react import (
     ReactRenderer,
     SSGPageRecord,
     ViteBundler,
+    discover_file_routes,
 )
 from shetabpy.rendering.registry import RenderRegistry
 from shetabpy.rendering.static import (
@@ -53,6 +56,8 @@ __all__ = [
     "AssetEntry",
     "AssetManifest",
     "DynamicSSGEngine",
+    "FileRoute",
+    "FileRoutingManifest",
     "FrontendBuildResult",
     "FrontendBundler",
     "JinjaTemplateEngine",
@@ -74,6 +79,7 @@ __all__ = [
     "Template",
     "TemplateConfig",
     "ViteBundler",
+    "discover_file_routes",
     "dispatch_python_html_result",
     "escape_html",
     "guess_content_type",

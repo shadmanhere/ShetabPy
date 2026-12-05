@@ -9,12 +9,13 @@ import os
 import subprocess
 import textwrap
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 from shetabpy.core.metadata import RouteDefinition
 from shetabpy.exceptions import CompilationError, ConfigurationError
+from shetabpy.rendering.react.routing import FileRoute, FileRoutingManifest, discover_file_routes
 from shetabpy.rendering.react.types import ReactConfig
 
 FRONTEND_EXTENSIONS: frozenset[str] = frozenset({".tsx", ".ts", ".jsx", ".js", ".css"})
@@ -39,7 +40,7 @@ rl.on("line", (line) => {
       process.stdout.write(JSON.stringify({ id: reqId, ok: true, pid: process.pid }) + "\\n");
       return;
     }
-    const html = renderPage(req.component, req.props || {});
+    const html = renderPage(req.component, req.props || {}, req.location || "/");
     process.stdout.write(JSON.stringify({ id: reqId, html }) + "\\n");
   } catch (err) {
     const message = err instanceof Error ? err.stack || err.message : String(err);
@@ -124,6 +125,9 @@ def validate_react_references(
 ) -> dict[str, str]:
     """Discover React pages and verify statically referenced components exist."""
     pages = discover_react_pages(config.pages_dir)
+    if config.file_routing:
+        manifest = discover_file_routes(config.pages_dir, route_prefix=config.route_prefix)
+        pages.update(manifest.page_components)
     refs = extract_static_react_references(routes)
     for route_def, comp_name in refs:
         normalized = comp_name.strip("/")
@@ -132,7 +136,7 @@ def validate_react_references(
                 f"Route {route_def.method} {route_def.normalized_path!r} references missing "
                 f"React page {comp_name!r} in {config.pages_dir!r}."
             )
-    return pages
+    return dict(sorted(pages.items()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,11 +178,265 @@ def _find_vite_entrypoint(frontend_dir: Path) -> Path:
     )
 
 
+def _detect_react_router(frontend_dir: Path) -> tuple[bool, str]:
+    """Return `(is_installed, static_router_import_pkg)` for react-router-dom."""
+    candidates = [
+        Path("node_modules/react-router-dom/package.json"),
+        frontend_dir / "node_modules/react-router-dom/package.json",
+    ]
+    for pkg_json_path in candidates:
+        if not pkg_json_path.is_file():
+            continue
+        try:
+            raw = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return (True, "react-router-dom")
+        if isinstance(raw, dict):
+            pkg = cast("dict[str, object]", raw)
+            exports = pkg.get("exports")
+            if isinstance(exports, dict) and "./server" in cast("dict[str, object]", exports):
+                return (True, "react-router-dom/server")
+        return (True, "react-router-dom")
+    return (False, "react-router-dom")
+
+
 def _relative_import_specifier(from_dir: Path, target_file: Path) -> str:
     rel = Path(os.path.relpath(target_file.resolve(), from_dir.resolve())).as_posix()
     if not rel.startswith("."):
         return f"./{rel}"
     return rel
+
+
+def _empty_layout_children() -> dict[str, _LayoutNode]:
+    return {}
+
+
+def _empty_layout_routes() -> list[FileRoute]:
+    return []
+
+
+@dataclass(slots=True)
+class _LayoutNode:
+    layout_comp: str | None = None
+    children: dict[str, _LayoutNode] = field(default_factory=_empty_layout_children)
+    routes: list[FileRoute] = field(default_factory=_empty_layout_routes)
+
+
+def _insert_route_into_layout_tree(root: _LayoutNode, route_item: FileRoute) -> None:
+    node = root
+    for layout_comp in route_item.layouts:
+        child = node.children.get(layout_comp)
+        if child is None:
+            child = _LayoutNode(layout_comp=layout_comp)
+            node.children[layout_comp] = child
+        node = child
+    node.routes.append(route_item)
+
+
+def _render_layout_tree_jsx(
+    node: _LayoutNode,
+    *,
+    component_vars: Mapping[str, str],
+    indent: int,
+    include_wildcard_at_root: bool,
+) -> list[str]:
+    pad = " " * indent
+    lines: list[str] = []
+
+    for child_layout, child_node in node.children.items():
+        layout_var = component_vars[child_layout]
+        lines.append(f"{pad}<Route element={{<{layout_var} />}}>")
+        lines.extend(
+            _render_layout_tree_jsx(
+                child_node,
+                component_vars=component_vars,
+                indent=indent + 2,
+                include_wildcard_at_root=False,
+            )
+        )
+        if child_node is node.children.get("_layout") and include_wildcard_at_root:
+            lines.append(f'{pad}  <Route path="*" element={{<WildcardFallback {{...props}} />}} />')
+        lines.append(f"{pad}</Route>")
+
+    for route_item in node.routes:
+        comp_json = json.dumps(route_item.component)
+        lines.append(
+            f"{pad}<Route "
+            f"path={json.dumps(route_item.react_router_path)} "
+            f"element={{<RoutePage componentName={comp_json} {{...props}} />}} "
+            f"/>"
+        )
+
+    if include_wildcard_at_root and "_layout" not in node.children:
+        lines.append(f'{pad}<Route path="*" element={{<WildcardFallback {{...props}} />}} />')
+
+    return lines
+
+
+def _build_shetab_router_source(
+    *,
+    all_pages: Mapping[str, str],
+    entries_dir: Path,
+    file_manifest: FileRoutingManifest,
+) -> tuple[str, dict[str, str]]:
+    import_lines: list[str] = [
+        'import React, { createContext, useContext } from "react";',
+        'import { Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";',
+    ]
+    component_vars: dict[str, str] = {}
+    map_entries: list[str] = []
+
+    for idx, (comp_name, page_rel_path) in enumerate(sorted(all_pages.items())):
+        import_spec = _relative_import_specifier(entries_dir, Path(page_rel_path))
+        var_name = f"Page_{idx}"
+        component_vars[comp_name] = var_name
+        import_lines.append(f"import {var_name} from {json.dumps(import_spec)};")
+        map_entries.append(f"  {json.dumps(comp_name)}: {var_name},")
+
+    tree = _LayoutNode()
+    for route_item in file_manifest.routes:
+        _insert_route_into_layout_tree(tree, route_item)
+
+    if (
+        file_manifest.layouts
+        and "" in file_manifest.layouts
+        and file_manifest.layouts[""] not in tree.children
+    ):
+        root_layout = file_manifest.layouts[""]
+        tree.children[root_layout] = _LayoutNode(layout_comp=root_layout)
+
+    route_jsx_lines = _render_layout_tree_jsx(
+        tree,
+        component_vars=component_vars,
+        indent=8,
+        include_wildcard_at_root=True,
+    )
+
+    not_found_var = (
+        component_vars.get(file_manifest.not_found_file)
+        if file_manifest.not_found_file is not None
+        else None
+    )
+    error_var = (
+        component_vars.get(file_manifest.error_file)
+        if file_manifest.error_file is not None
+        else None
+    )
+
+    not_found_decl = (
+        "const NotFoundPage: React.ComponentType<Record<string, unknown>> | null = "
+        f"{not_found_var};"
+        if not_found_var is not None
+        else "const NotFoundPage: React.ComponentType<Record<string, unknown>> | null = null;"
+    )
+    error_decl = (
+        f"const CustomErrorPage: React.ComponentType<{{ error?: unknown }}> | null = {error_var};"
+        if error_var is not None
+        else "const CustomErrorPage: React.ComponentType<{ error?: unknown }> | null = null;"
+    )
+
+    lines = [
+        *import_lines,
+        "",
+        "const ShetabPropsContext = createContext<Record<string, unknown>>({});",
+        "",
+        "export function useShetabProps<T = Record<string, unknown>>(): T {",
+        "  return useContext(ShetabPropsContext) as T;",
+        "}",
+        "",
+        "export interface ShetabAppProps {",
+        "  initialComponent: string;",
+        "  initialProps: Record<string, unknown>;",
+        "  initialLocation: string;",
+        "}",
+        "",
+        "const PAGES: Record<string, React.ComponentType<Record<string, unknown>>> = {",
+        *map_entries,
+        "};",
+        not_found_decl,
+        error_decl,
+        "",
+        "export class ShetabErrorBoundary extends React.Component<",
+        "  { children: React.ReactNode },",
+        "  { hasError: boolean; error: unknown }",
+        "> {",
+        "  constructor(props: { children: React.ReactNode }) {",
+        "    super(props);",
+        "    this.state = { hasError: false, error: null };",
+        "  }",
+        "  static getDerivedStateFromError(error: unknown) {",
+        "    return { hasError: true, error };",
+        "  }",
+        "  render() {",
+        "    if (this.state.hasError) {",
+        "      if (CustomErrorPage) {",
+        "        return React.createElement(CustomErrorPage, { error: this.state.error });",
+        "      }",
+        '      return React.createElement("div", { className: "shetab-error" }, "Render Error");',
+        "    }",
+        "    return this.props.children;",
+        "  }",
+        "}",
+        "",
+        "function RoutePage({",
+        "  componentName,",
+        "  initialComponent,",
+        "  initialProps,",
+        "  initialLocation,",
+        "}: ShetabAppProps & { componentName: string }) {",
+        "  const loc = useLocation();",
+        "  const rrParams = useParams();",
+        "  const Page = PAGES[componentName];",
+        "  if (!Page) {",
+        "    return null;",
+        "  }",
+        "  const currentLoc = loc.pathname + loc.search;",
+        "  const useServerProps =",
+        "    currentLoc === initialLocation && componentName === initialComponent;",
+        "  const resolvedProps: Record<string, unknown> = useServerProps",
+        "    ? initialProps",
+        "    : {",
+        "        params: rrParams,",
+        "        query: Object.fromEntries(new URLSearchParams(loc.search).entries()),",
+        "      };",
+        "  return (",
+        "    <ShetabPropsContext.Provider value={resolvedProps}>",
+        "      <Page {...resolvedProps} />",
+        "    </ShetabPropsContext.Provider>",
+        "  );",
+        "}",
+        "",
+        "function WildcardFallback(props: ShetabAppProps) {",
+        "  const loc = useLocation();",
+        "  const currentLoc = loc.pathname + loc.search;",
+        '  if (currentLoc === props.initialLocation && props.initialComponent !== "404") {',
+        "    const DirectPage = PAGES[props.initialComponent];",
+        "    if (DirectPage) {",
+        "      return (",
+        "        <ShetabPropsContext.Provider value={props.initialProps}>",
+        "          <DirectPage {...props.initialProps} />",
+        "        </ShetabPropsContext.Provider>",
+        "      );",
+        "    }",
+        "  }",
+        "  if (NotFoundPage) {",
+        "    return React.createElement(NotFoundPage, props.initialProps);",
+        "  }",
+        '  return React.createElement("div", { className: "shetab-not-found" }, "404 Not Found");',
+        "}",
+        "",
+        "export function ShetabRouterApp(props: ShetabAppProps) {",
+        "  return (",
+        "    <ShetabErrorBoundary>",
+        "      <Routes>",
+        *route_jsx_lines,
+        "      </Routes>",
+        "    </ShetabErrorBoundary>",
+        "  );",
+        "}",
+        "",
+    ]
+    return ("\n".join(lines), component_vars)
 
 
 class ViteBundler:
@@ -192,11 +450,27 @@ class ViteBundler:
         pages: Mapping[str, str],
     ) -> FrontendBuildResult:
         """Run `vite build` (client + manifest) and `vite build --ssr`, writing worker.mjs."""
-        if not pages:
-            raise ConfigurationError(f"No React page components found under {config.pages_dir!r}.")
-
         frontend_dir = Path(config.frontend_dir)
         vite_js = _find_vite_entrypoint(frontend_dir)
+        has_router, static_router_pkg = (
+            _detect_react_router(frontend_dir) if config.router else (False, "react-router-dom")
+        )
+        if config.file_routing and not has_router:
+            raise ConfigurationError(
+                "ReactConfig.file_routing=True requires `react-router-dom` in node_modules. "
+                "Install it with `npm install react-router-dom`."
+            )
+
+        file_manifest = (
+            discover_file_routes(config.pages_dir, route_prefix=config.route_prefix)
+            if config.file_routing
+            else FileRoutingManifest(routes=(), layouts={})
+        )
+        all_pages = dict(pages)
+        if config.file_routing:
+            all_pages.update(file_manifest.page_components)
+        if not all_pages:
+            raise ConfigurationError(f"No React page components found under {config.pages_dir!r}.")
 
         entries_dir = output_dir / ".vite-entries"
         entries_dir.mkdir(parents=True, exist_ok=True)
@@ -204,16 +478,88 @@ class ViteBundler:
         ssr_dir = output_dir / "ssr"
 
         client_inputs: dict[str, str] = {}
-        ssr_imports: list[str] = []
-        ssr_map_entries: list[str] = []
+        if has_router:
+            router_src, _ = _build_shetab_router_source(
+                all_pages=all_pages,
+                entries_dir=entries_dir,
+                file_manifest=file_manifest,
+            )
+            (entries_dir / "shetab-router.tsx").write_text(router_src, encoding="utf-8")
 
-        for idx, (comp_name, page_rel_path) in enumerate(sorted(pages.items())):
-            page_path = Path(page_rel_path)
-            import_spec = _relative_import_specifier(entries_dir, page_path)
-            safe_slug = comp_name.replace("/", "__").replace(".", "_")
-            hydrate_file = entries_dir / f"hydrate_{safe_slug}.tsx"
-            hydrate_file.write_text(
+            for comp_name in sorted(all_pages.keys()):
+                safe_slug = (
+                    comp_name.replace("/", "__")
+                    .replace(".", "_")
+                    .replace("[", "_")
+                    .replace("]", "_")
+                )
+                hydrate_file = entries_dir / f"hydrate_{safe_slug}.tsx"
+                hydrate_file.write_text(
+                    f"""import React from "react";
+import {{ hydrateRoot }} from "react-dom/client";
+import {{ BrowserRouter }} from "react-router-dom";
+import {{ ShetabRouterApp }} from "./shetab-router";
+
+const rootEl = document.getElementById("root");
+const propsEl = document.getElementById("__shetab_props__");
+const routerEl = document.getElementById("__shetab_router__");
+const initialProps = propsEl && propsEl.textContent ? JSON.parse(propsEl.textContent) : {{}};
+const routerMeta = routerEl && routerEl.textContent ? JSON.parse(routerEl.textContent) : {{}};
+const initialComponent = routerMeta.component || {json.dumps(comp_name)};
+const initialLocation = routerMeta.location || window.location.pathname + window.location.search;
+
+if (rootEl) {{
+  hydrateRoot(
+    rootEl,
+    <BrowserRouter>
+      <ShetabRouterApp
+        initialComponent={{initialComponent}}
+        initialProps={{initialProps}}
+        initialLocation={{initialLocation}}
+      />
+    </BrowserRouter>
+  );
+}}
+""",
+                    encoding="utf-8",
+                )
+                client_inputs[comp_name] = hydrate_file.as_posix()
+
+            ssr_entry_file = entries_dir / "ssr-entry.tsx"
+            ssr_entry_file.write_text(
                 f"""import React from "react";
+import {{ renderToString }} from "react-dom/server";
+import {{ StaticRouter }} from {json.dumps(static_router_pkg)};
+import {{ ShetabRouterApp }} from "./shetab-router";
+
+export function renderPage(
+  componentName: string,
+  props: Record<string, unknown>,
+  location: string = "/"
+): string {{
+  return renderToString(
+    <StaticRouter location={{location}}>
+      <ShetabRouterApp
+        initialComponent={{componentName}}
+        initialProps={{props}}
+        initialLocation={{location}}
+      />
+    </StaticRouter>
+  );
+}}
+""",
+                encoding="utf-8",
+            )
+        else:
+            ssr_imports: list[str] = []
+            ssr_map_entries: list[str] = []
+            for idx, (comp_name, page_rel_path) in enumerate(sorted(all_pages.items())):
+                page_path = Path(page_rel_path)
+                import_spec = _relative_import_specifier(entries_dir, page_path)
+                safe_slug = comp_name.replace("/", "__").replace(".", "_")
+                hydrate_file = entries_dir / f"hydrate_{safe_slug}.tsx"
+                hydrate_file.write_text(
+                    f"""import React from "react";
 import {{ hydrateRoot }} from "react-dom/client";
 import PageComponent from {json.dumps(import_spec)};
 
@@ -246,59 +592,59 @@ if (rootEl) {{
   );
 }}
 """,
+                    encoding="utf-8",
+                )
+                client_inputs[comp_name] = hydrate_file.as_posix()
+
+                var_name = f"Page_{idx}"
+                ssr_imports.append(f"import {var_name} from {json.dumps(import_spec)};")
+                ssr_map_entries.append(f"  {json.dumps(comp_name)}: {var_name},")
+
+            ssr_entry_file = entries_dir / "ssr-entry.tsx"
+            ssr_entry_file.write_text(
+                "\n".join(
+                    [
+                        'import React from "react";',
+                        'import { renderToString } from "react-dom/server";',
+                        *ssr_imports,
+                        "",
+                        "class ShetabErrorBoundary extends React.Component<",
+                        "  { children: React.ReactNode },",
+                        "  { hasError: boolean }",
+                        "> {",
+                        "  constructor(props: { children: React.ReactNode }) {",
+                        "    super(props);",
+                        "    this.state = { hasError: false };",
+                        "  }",
+                        "  static getDerivedStateFromError() {",
+                        "    return { hasError: true };",
+                        "  }",
+                        "  render() {",
+                        "    if (this.state.hasError) {",
+                        '      return React.createElement("div", { className: "shetab-error" }, "Render Error");',  # noqa: E501
+                        "    }",
+                        "    return this.props.children;",
+                        "  }",
+                        "}",
+                        "",
+                        "const PAGES: Record<string, React.ComponentType<Record<string, unknown>>> = {",  # noqa: E501
+                        *ssr_map_entries,
+                        "};",
+                        "",
+                        "export function renderPage(componentName: string, props: Record<string, unknown>, _location: string = '/'): string {",  # noqa: E501
+                        "  const Component = PAGES[componentName];",
+                        "  if (!Component) {",
+                        "    throw new Error(`Unknown React page component: ${componentName}`);",
+                        "  }",
+                        "  return renderToString(",
+                        "    React.createElement(ShetabErrorBoundary, null, React.createElement(Component, props))",  # noqa: E501
+                        "  );",
+                        "}",
+                        "",
+                    ]
+                ),
                 encoding="utf-8",
             )
-            client_inputs[comp_name] = hydrate_file.as_posix()
-
-            var_name = f"Page_{idx}"
-            ssr_imports.append(f"import {var_name} from {json.dumps(import_spec)};")
-            ssr_map_entries.append(f"  {json.dumps(comp_name)}: {var_name},")
-
-        ssr_entry_file = entries_dir / "ssr-entry.tsx"
-        ssr_entry_file.write_text(
-            "\n".join(
-                [
-                    'import React from "react";',
-                    'import { renderToString } from "react-dom/server";',
-                    *ssr_imports,
-                    "",
-                    "class ShetabErrorBoundary extends React.Component<",
-                    "  { children: React.ReactNode },",
-                    "  { hasError: boolean }",
-                    "> {",
-                    "  constructor(props: { children: React.ReactNode }) {",
-                    "    super(props);",
-                    "    this.state = { hasError: false };",
-                    "  }",
-                    "  static getDerivedStateFromError() {",
-                    "    return { hasError: true };",
-                    "  }",
-                    "  render() {",
-                    "    if (this.state.hasError) {",
-                    '      return React.createElement("div", { className: "shetab-error" }, "Render Error");',  # noqa: E501
-                    "    }",
-                    "    return this.props.children;",
-                    "  }",
-                    "}",
-                    "",
-                    "const PAGES: Record<string, React.ComponentType<Record<string, unknown>>> = {",
-                    *ssr_map_entries,
-                    "};",
-                    "",
-                    "export function renderPage(componentName: string, props: Record<string, unknown>): string {",  # noqa: E501
-                    "  const Component = PAGES[componentName];",
-                    "  if (!Component) {",
-                    "    throw new Error(`Unknown React page component: ${componentName}`);",
-                    "  }",
-                    "  return renderToString(",
-                    "    React.createElement(ShetabErrorBoundary, null, React.createElement(Component, props))",  # noqa: E501
-                    "  );",
-                    "}",
-                    "",
-                ]
-            ),
-            encoding="utf-8",
-        )
 
         client_inputs_rel = {
             k: Path(os.path.relpath(Path(v).resolve(), entries_dir.resolve())).as_posix()
@@ -311,6 +657,14 @@ if (rootEl) {{
             os.path.relpath(ssr_dir.resolve(), entries_dir.resolve())
         ).as_posix()
         base_url = config.assets_url_prefix.rstrip("/") + "/"
+        ssr_externals = [
+            "react",
+            "react-dom",
+            "react-dom/server",
+            "react-router",
+            "react-router-dom",
+            "react-router-dom/server",
+        ]
 
         vite_config_file = entries_dir / "vite.config.mjs"
         vite_config_file.write_text(
@@ -350,7 +704,7 @@ export default defineConfig(({{ isSsrBuild }}) => ({{
         }},
       }},
   ssr: {{
-    external: ["react", "react-dom", "react-dom/server"],
+    external: {json.dumps(ssr_externals)},
   }},
 }}));
 """,
@@ -381,7 +735,7 @@ export default defineConfig(({{ isSsrBuild }}) => ({{
             manifest_candidate = assets_dir / "manifest.json"
 
         return FrontendBuildResult(
-            pages=dict(sorted(pages.items())),
+            pages=dict(sorted(all_pages.items())),
             assets_dir=assets_dir.as_posix(),
             ssr_dir=ssr_dir.as_posix(),
             manifest_path=manifest_candidate.as_posix(),

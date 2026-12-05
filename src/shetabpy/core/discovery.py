@@ -465,6 +465,16 @@ def load_pyproject_react_config(cwd: Path | None = None) -> ReactConfig | None:
             "[tool.shetabpy.react].ssr_timeout_seconds must be a positive number."
         )
 
+    file_routing = rc.get("file_routing", False)
+    if not isinstance(file_routing, bool):
+        raise CompilationError("[tool.shetabpy.react].file_routing must be a boolean.")
+    router = rc.get("router", True)
+    if not isinstance(router, bool):
+        raise CompilationError("[tool.shetabpy.react].router must be a boolean.")
+    route_prefix = rc.get("route_prefix", "")
+    if not isinstance(route_prefix, str):
+        raise CompilationError("[tool.shetabpy.react].route_prefix must be a string.")
+
     return ReactConfig(
         frontend_dir=_str("frontend_dir", "frontend"),
         pages_dir=_str("pages_dir", "frontend/pages"),
@@ -475,4 +485,7 @@ def load_pyproject_react_config(cwd: Path | None = None) -> ReactConfig | None:
         ssr_timeout_seconds=float(timeout_raw),
         node_executable=_str("node_executable", "node"),
         title=_str("title", "ShetabPy App"),
+        file_routing=file_routing,
+        router=router,
+        route_prefix=route_prefix,
     )

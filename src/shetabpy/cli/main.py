@@ -156,8 +156,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
             or TemplateConfig()
         )
         validate_template_references(bundle.registry.routes, tpl_cfg)
-    if any((r.render_mode or default_mode) == "react" for r in bundle.registry.routes) or (
-        bundle.app_settings is not None and bundle.app_settings.react is not None
+    if (
+        any((r.render_mode or default_mode) == "react" for r in bundle.registry.routes)
+        or (bundle.app_settings is not None and bundle.app_settings.react is not None)
+        or load_pyproject_react_config() is not None
     ):
         react_cfg = (
             (bundle.app_settings.react if bundle.app_settings is not None else None)
@@ -179,7 +181,8 @@ def _cmd_routes(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     scan_modules, _ = _resolve_scan_and_output(scan_arg)
 
-    registry = build_registry(scan=scan_modules)
+    bundle = build_application_bundle(scan=scan_modules)
+    registry = bundle.registry
     if as_json:
         payload = [
             {

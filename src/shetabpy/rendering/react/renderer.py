@@ -53,7 +53,13 @@ class ReactRenderer:
         """Clear cached AssetManifest so it reloads on the next request."""
         self._manifest = None
 
-    def build_document(self, descriptor: React, ssr_html: str) -> str:
+    def build_document(
+        self,
+        descriptor: React,
+        ssr_html: str,
+        *,
+        location: str = "/",
+    ) -> str:
         """Wrap *ssr_html* in a complete HTML5 shell with safe serialized props and Vite tags."""
         manifest = self._get_manifest()
         css_tags, js_tags = manifest.render_tags(
@@ -66,6 +72,9 @@ class ReactRenderer:
             for k, v in descriptor.meta.items()
         )
         props_json = safe_json_for_script(descriptor.props).value
+        router_json = safe_json_for_script(
+            {"component": descriptor.component, "location": location}
+        ).value
 
         parts = [
             "<!DOCTYPE html>",
@@ -87,15 +96,28 @@ class ReactRenderer:
                 f'  <script id="__shetab_props__" type="application/json">{props_json}</script>',
             ]
         )
+        if self._config.router:
+            parts.append(
+                f'  <script id="__shetab_router__" type="application/json">{router_json}</script>'
+            )
         if js_tags:
             parts.append(js_tags)
         parts.extend(["</body>", "</html>", ""])
         return "\n".join(parts)
 
-    async def render_to_string(self, descriptor: React) -> str:
+    async def render_to_string(
+        self,
+        descriptor: React,
+        *,
+        location: str = "/",
+    ) -> str:
         """Run SSR via NodeSSRPool and build the complete HTML document string."""
-        ssr_html = await self._pool.render(descriptor.component, descriptor.props)
-        return self.build_document(descriptor, ssr_html)
+        ssr_html = await self._pool.render(
+            descriptor.component,
+            descriptor.props,
+            location=location,
+        )
+        return self.build_document(descriptor, ssr_html, location=location)
 
     async def render(
         self,
@@ -116,7 +138,12 @@ class ReactRenderer:
                 f"{type(value).__name__!r}. Return React(...) or a Response subclass."
             )
 
-        document = await self.render_to_string(value)
+        qs_bytes = scope.get("query_string", b"")
+        location = scope["path"]
+        if qs_bytes:
+            location = f"{location}?{qs_bytes.decode('latin-1')}"
+
+        document = await self.render_to_string(value, location=location)
         resolved_status = value.status_code if value.status_code is not None else status_code
         await send_html_bytes(
             send,

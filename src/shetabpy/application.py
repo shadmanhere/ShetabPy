@@ -210,6 +210,7 @@ class Shetab:
             services=self._services,
             providers=self._providers,
             config=self.config,
+            react_config=self._react_config,
         )
         self.container.graph = di_graph
         needs_template_engine = (

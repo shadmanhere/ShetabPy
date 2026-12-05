@@ -17,13 +17,22 @@ def normalize_path(path: str) -> str:
 
     segments = [seg for seg in path.split("/") if seg]
     seen_params: set[str] = set()
-    for segment in segments:
+    for index, segment in enumerate(segments):
         if "{" in segment or "}" in segment:
             if not (segment.startswith("{") and segment.endswith("}")):
                 raise RouteValidationError(
                     f"Path parameter must occupy an entire path segment: {segment!r} in {path!r}"
                 )
-            param_name = segment[1:-1]
+            inner = segment[1:-1]
+            is_catchall = inner.startswith("*")
+            if is_catchall:
+                if index != len(segments) - 1:
+                    raise RouteValidationError(
+                        f"Catch-all parameter {segment!r} must be the final segment in {path!r}"
+                    )
+                param_name = inner[1:]
+            else:
+                param_name = inner
             if (
                 not param_name
                 or "{" in param_name
@@ -63,19 +72,22 @@ def extract_path_param_names(normalized_path: str) -> tuple[str, ...]:
     """Return ordered parameter names from a normalized route path."""
     if normalized_path == "/":
         return ()
-    return tuple(
-        segment[1:-1]
-        for segment in normalized_path.split("/")[1:]
-        if segment.startswith("{") and segment.endswith("}")
-    )
+    names: list[str] = []
+    for segment in normalized_path.split("/")[1:]:
+        if segment.startswith("{") and segment.endswith("}"):
+            inner = segment[1:-1]
+            names.append(inner[1:] if inner.startswith("*") else inner)
+    return tuple(names)
 
 
 def structural_path_key(normalized_path: str) -> str:
-    """Convert parameter names to canonical '{}' placeholders for conflict detection."""
+    """Convert parameter names to canonical '{}' / '{*}' placeholders for conflict detection."""
     if normalized_path == "/":
         return "/"
     parts = [
-        "{}" if segment.startswith("{") and segment.endswith("}") else segment
+        ("{*}" if segment.startswith("{*") else "{}")
+        if segment.startswith("{") and segment.endswith("}")
+        else segment
         for segment in normalized_path.split("/")[1:]
     ]
     return "/" + "/".join(parts)
@@ -96,12 +108,21 @@ class MatchResult[T]:
 
 
 class _TrieNode[T]:
-    __slots__ = ("handlers", "param_child", "param_name", "static_children")
+    __slots__ = (
+        "catchall_handlers",
+        "catchall_name",
+        "handlers",
+        "param_child",
+        "param_name",
+        "static_children",
+    )
 
     def __init__(self) -> None:
         self.static_children: dict[str, _TrieNode[T]] = {}
         self.param_name: str | None = None
         self.param_child: _TrieNode[T] | None = None
+        self.catchall_name: str | None = None
+        self.catchall_handlers: dict[str, T] = {}
         self.handlers: dict[str, T] = {}
 
 
@@ -124,6 +145,17 @@ class RouteMatcher[T]:
 
         node = self._root
         for segment in normalized_path.split("/")[1:]:
+            if segment.startswith("{*") and segment.endswith("}"):
+                param_name = segment[2:-1]
+                if node.catchall_name is None:
+                    node.catchall_name = param_name
+                elif node.catchall_name != param_name:
+                    raise RouteValidationError(
+                        f"Conflicting catch-all parameter names {{{param_name}}} "
+                        f"(existing {{{node.catchall_name}}}) in path {normalized_path!r}"
+                    )
+                node.catchall_handlers[upper_method] = target
+                return
             if segment.startswith("{") and segment.endswith("}"):
                 param_name = segment[1:-1]
                 if node.param_child is None:
@@ -209,5 +241,8 @@ class RouteMatcher[T]:
                 handlers, params = result
                 merged_params = {node.param_name: segment, **params}
                 return (handlers, merged_params)
+
+        if node.catchall_handlers and node.catchall_name is not None:
+            return (node.catchall_handlers, {node.catchall_name: "/".join(segments[index:])})
 
         return None
