@@ -156,6 +156,8 @@ class RouteMatcher[T]:
         static_handlers = self._static.get(normalized)
         if static_handlers is not None:
             direct = static_handlers.get(upper_method)
+            if direct is None and upper_method == "HEAD":
+                direct = static_handlers.get("GET")
             if direct is not None:
                 return MatchResult(status="matched", target=direct)
 
@@ -165,6 +167,8 @@ class RouteMatcher[T]:
         if trie_match is not None:
             trie_handlers, params = trie_match
             target = trie_handlers.get(upper_method)
+            if target is None and upper_method == "HEAD":
+                target = trie_handlers.get("GET")
             if target is not None:
                 return MatchResult(status="matched", target=target, path_params=params)
 

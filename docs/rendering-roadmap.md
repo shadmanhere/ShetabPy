@@ -50,40 +50,40 @@ src/shetabpy/
 
 ## 3. Phased Implementation Plan
 
-### Phase 1 — Rendering Core, Per-Route Configuration & Native Python HTML
+### Phase 1 — Rendering Core, Per-Route Configuration & Native Python HTML *(Completed)*
 
 **Goal:** Establish the foundational rendering subsystem, HTML error-page boundary, and Native Python HTML with zero new runtime dependencies.
 
-- **Metadata & Decorators (`src/shetabpy/core/metadata.py`, `src/shetabpy/routing/decorators.py`, `src/shetabpy/routing/registry.py`):**
+- [x] **Metadata & Decorators (`src/shetabpy/core/metadata.py`, `src/shetabpy/routing/decorators.py`, `src/shetabpy/routing/registry.py`):**
   - Add `RenderMode = Literal["json", "python", "template", "react", "ssg"]` and `render: RenderMode | None = None` to `RouteMetadata` and `RouteDefinition`, plus `@GET`/`@POST`/`@PUT`/`@PATCH`/`@DELETE`/`@route`.
   - Validate `render` values and catch obvious compile-time return-annotation mismatches where annotated.
-- **Native Python HTML & Escaping (`src/shetabpy/rendering/html.py`):**
+- [x] **Native Python HTML & Escaping (`src/shetabpy/rendering/html.py`):**
   - Implement `SafeHTML` (distinct trusted markup type — never implicitly wraps arbitrary `str`), `escape_html(value)` using stdlib `html.escape`, and safe interpolation helpers.
   - Implement `HTML(content, *, status_code=200, headers=None)` over `HTMLResponse` with cookie/header helpers and zero runtime HTML parsing.
   - Implement `StreamingHTMLResponse` built on `StreamingResponse` (`media_type="text/html; charset=utf-8"`).
   - Implement auto-escaped HTML error page rendering (`render_html_error_page(...)`) used when a rendered route raises `HTTPException` or an unhandled `500` error.
-- **Error Boundary & Instance Registry (`src/shetabpy/application.py`, `src/shetabpy/rendering/`):**
+- [x] **Error Boundary & Instance Registry (`src/shetabpy/application.py`, `src/shetabpy/rendering/`):**
   - Define `RenderEngine` protocol and instance-scoped `RenderRegistry` on `Shetab`.
   - Track the matched route's `RenderMode` in the request/error boundary so `"python"`, `"template"`, `"react"`, and `"ssg"` routes emit HTML error pages (respecting `ShetabConfig.expose_error_details`, `CORSConfig`, `SecurityHeadersConfig`, and custom `@app.exception_handler(...)` hooks), while `"json"` / default routes continue emitting JSON `serialize_error(...)` envelopes.
-- **AOT Compiler Integration (`src/shetabpy/core/compiler.py`, `src/shetabpy/cli/main.py`, `src/shetabpy/typescript/`):**
+- [x] **AOT Compiler Integration (`src/shetabpy/core/compiler.py`, `src/shetabpy/cli/main.py`, `src/shetabpy/typescript/`):**
   - Resolve each route's rendering dispatch path at compile time in both `compile_registry` and generated `.shetab/compiled_app.py`.
   - Record `render_mode` in `.shetab/manifest.json` and display it in `shetabpy routes`.
   - Update `.shetab/openapi.json` and `.shetab/types.ts` generation to handle non-JSON `text/html` routes cleanly.
-- **Tests:** Unit + integration tests for `HTML`, `SafeHTML` XSS escaping, headers/status/cookies, `StreamingHTMLResponse`, per-route `render="python"`, HTML error pages (`404`/`422`/`500` + `expose_error_details` + security headers), AOT `.shetab/compiled_app.py` parity, and zero-overhead verification.
+- [x] **Tests:** Unit + integration tests for `HTML`, `SafeHTML` XSS escaping, headers/status/cookies, `StreamingHTMLResponse`, per-route `render="python"`, HTML error pages (`404`/`422`/`500` + `expose_error_details` + security headers), AOT `.shetab/compiled_app.py` parity, and zero-overhead verification.
 
 ---
 
-### Phase 2 — Static File Serving & Routing Prerequisites
+### Phase 2 — Static File Serving & Routing Prerequisites *(Completed)*
 
 **Goal:** Add the HTTP and routing primitives required for Vite asset delivery and SSG static HTML serving.
 
-- **HTTP `HEAD` Support (`src/shetabpy/core/metadata.py`, `src/shetabpy/routing/`):**
+- [x] **HTTP `HEAD` Support (`src/shetabpy/core/metadata.py`, `src/shetabpy/routing/`):**
   - Extend `VALID_HTTP_METHODS` and matcher dispatch for `HEAD` requests on static and `GET` routes where appropriate.
-- **Static File Responder (`src/shetabpy/rendering/static.py`):**
+- [x] **Static File Responder (`src/shetabpy/rendering/static.py`):**
   - Raw ASGI 3.0 static file responder with canonical path-traversal protection (`Path.resolve().is_relative_to(...)`), MIME type resolution, `ETag` / `If-None-Match` (`304 Not Modified`), `Cache-Control` (immutable hashed assets vs HTML), and chunked async reads.
-- **Static Mount / Prefix Dispatch (`src/shetabpy/application.py`, `src/shetabpy/core/compiler.py`):**
+- [x] **Static Mount / Prefix Dispatch (`src/shetabpy/application.py`, `src/shetabpy/core/compiler.py`):**
   - Mount static directories (e.g., `/_shetab/assets` and `.shetab/static`) onto `Shetab` and `.shetab/compiled_app.py` with fast prefix dispatch before fallback `404`.
-- **Tests:** Path traversal (`../`, URL-encoded `%2e%2e`, symlinks), `ETag`/`304`, `HEAD`, MIME types, and coexistence with dynamic API routes.
+- [x] **Tests:** Path traversal (`../`, URL-encoded `%2e%2e`, symlinks), `ETag`/`304`, `HEAD`, MIME types, and coexistence with dynamic API routes.
 
 ---
 

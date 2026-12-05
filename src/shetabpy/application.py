@@ -57,6 +57,7 @@ from shetabpy.http.security import (
 from shetabpy.logging import configure_logging
 from shetabpy.rendering.html import render_html_error_page
 from shetabpy.rendering.registry import RenderRegistry
+from shetabpy.rendering.static import StaticMount
 from shetabpy.rendering.types import RenderingConfig
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
@@ -87,6 +88,7 @@ class Shetab:
         security_headers: SecurityHeadersConfig | None = None,
         rendering: RenderingConfig | None = None,
         render_registry: RenderRegistry | None = None,
+        static_mounts: Sequence[StaticMount] | None = None,
         auto_discover: bool = True,
     ) -> None:
         if config is None:
@@ -125,6 +127,7 @@ class Shetab:
         self._render_registry: RenderRegistry = (
             render_registry if render_registry is not None else RenderRegistry(config=rendering)
         )
+        self._static_mounts: list[StaticMount] = list(static_mounts or ())
         self._compiled: CompiledApplication | None = None
         self._req_id_prefix: str = uuid4().hex[:16]
         self._req_counter: itertools.count[int] = itertools.count(1)
@@ -201,6 +204,7 @@ class Shetab:
             container=self.container,
             max_body_bytes=self.config.max_request_body_bytes,
             render_registry=self._render_registry,
+            static_mounts=self._static_mounts,
         )
         self._compiled = compiled
         self._http_handler = compiled.http_handler
@@ -241,6 +245,39 @@ class Shetab:
     def render_registry(self) -> RenderRegistry:
         """Return the instance-scoped RenderRegistry for this application."""
         return self._render_registry
+
+    @property
+    def static_mounts(self) -> tuple[StaticMount, ...]:
+        """Return static directory mounts configured on this application."""
+        return tuple(self._static_mounts)
+
+    def mount_static(
+        self,
+        url_prefix: str,
+        directory: str,
+        *,
+        html: bool = False,
+        cache_control: str = "public, max-age=3600",
+        immutable: bool = False,
+    ) -> StaticMount:
+        """Mount a static directory under *url_prefix* before application startup."""
+        if self._explicit_http_handler:
+            raise RouteValidationError(
+                "Cannot call mount_static() when a custom http_handler was explicitly provided."
+            )
+        if self.lifecycle.state == "running":
+            raise RouteValidationError("Cannot add static mounts while the application is running.")
+        mount = StaticMount(
+            url_prefix=url_prefix,
+            directory=directory,
+            html=html,
+            cache_control=cache_control,
+            immutable=immutable,
+        )
+        self._static_mounts.append(mount)
+        self._recompile_routes()
+        self._pipeline = self._build_pipeline()
+        return mount
 
     def add_middleware(self, middleware: Middleware) -> Middleware:
         """Register an ASGI middleware and rebuild the precomputed pipeline before startup."""

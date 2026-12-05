@@ -330,7 +330,7 @@ def build_route_definition(
                 )
             )
         elif isinstance(http_marker, Form):
-            if metadata.method in {"GET", "DELETE"}:
+            if metadata.method in {"GET", "HEAD", "DELETE"}:
                 raise RouteValidationError(
                     f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
                     f"cannot declare a form body parameter {param.name!r}."
@@ -354,7 +354,7 @@ def build_route_definition(
                 default=default_val,
             )
         elif _is_body_model(annotation):
-            if metadata.method in {"GET", "DELETE"}:
+            if metadata.method in {"GET", "HEAD", "DELETE"}:
                 raise RouteValidationError(
                     f"Route {metadata.method} {normalized_path!r} ({handler.__qualname__}) "
                     f"cannot declare a request body parameter {param.name!r}."

@@ -17,6 +17,7 @@ from typing import cast
 from shetabpy.di.providers import get_provider_metadata, get_service_metadata
 from shetabpy.exceptions import CompilationError
 from shetabpy.http.security import CORSConfig, SecurityHeadersConfig
+from shetabpy.rendering.static import StaticMount
 from shetabpy.rendering.types import RenderingConfig
 from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.router import Router
@@ -24,6 +25,7 @@ from shetabpy.routing.router import Router
 _SHETAB_DECORATOR_NAMES: frozenset[str] = frozenset(
     {
         "GET",
+        "HEAD",
         "POST",
         "PUT",
         "PATCH",
@@ -58,6 +60,7 @@ class AppBuildSettings:
     app_name: str | None = None
     max_request_body_bytes: int | None = None
     rendering: RenderingConfig | None = None
+    static_mounts: tuple[StaticMount, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +152,7 @@ def _extract_app_settings(
         if isinstance(rendering_raw, RenderingConfig) and rendering_raw.default_mode is not None
         else None
     )
+    static_raw = cast("tuple[object, ...]", getattr(app_obj, "static_mounts", ()))
     return AppBuildSettings(
         cors=cors,
         security_headers=security_headers,
@@ -156,6 +160,7 @@ def _extract_app_settings(
         app_name=app_name,
         max_request_body_bytes=max_body,
         rendering=rendering,
+        static_mounts=tuple(m for m in static_raw if isinstance(m, StaticMount)),
     )
 
 

@@ -6,8 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-HTTPMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
-VALID_HTTP_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+HTTPMethod = Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
+VALID_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
 
 RenderMode = Literal["json", "python", "template", "react", "ssg"]
 VALID_RENDER_MODES: frozenset[str] = frozenset({"json", "python", "template", "react", "ssg"})

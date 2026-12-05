@@ -104,6 +104,31 @@ class Router:
             render=render,
         )
 
+    def head(
+        self,
+        path: str,
+        *,
+        status_code: int = 200,
+        name: str | None = None,
+        tags: Sequence[str] = (),
+        summary: str | None = None,
+        description: str | None = None,
+        deprecated: bool = False,
+        render: RenderMode | None = None,
+    ) -> RouteDecorator:
+        """Register a HEAD route on this router."""
+        return self._make_decorator(
+            "HEAD",
+            path,
+            status_code=status_code,
+            name=name,
+            tags=tuple(tags),
+            summary=summary,
+            description=description,
+            deprecated=deprecated,
+            render=render,
+        )
+
     def post(
         self,
         path: str,

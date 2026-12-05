@@ -46,6 +46,7 @@ from shetabpy.http.request import Request
 from shetabpy.http.response import Response
 from shetabpy.rendering.html import SafeHTML, dispatch_python_html_result
 from shetabpy.rendering.registry import RenderRegistry
+from shetabpy.rendering.static import StaticFileResponder, StaticMount
 from shetabpy.rendering.types import RenderEngine, RenderResult
 from shetabpy.routing.matching import RouteMatcher
 from shetabpy.routing.registry import RouteRegistry
@@ -741,12 +742,26 @@ def _build_specialized_route_handler(
     return _dispatch
 
 
+def suppress_body_send(send: Send) -> Send:
+    """Wrap an ASGI Send callable so HTTP HEAD responses omit body bytes."""
+
+    async def _head_send(message: dict[str, object]) -> None:
+        if message.get("type") == "http.response.body":
+            if not message.get("more_body", False):
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        await send(message)
+
+    return _head_send
+
+
 def compile_registry(
     registry: RouteRegistry,
     *,
     container: DIContainer | None = None,
     max_body_bytes: int = 1_048_576,
     render_registry: RenderRegistry | None = None,
+    static_mounts: Sequence[StaticMount] = (),
 ) -> CompiledApplication:
     """Compile a frozen RouteRegistry into an O(1)+trie ASGI HTTPHandler."""
     registry.freeze()
@@ -758,15 +773,18 @@ def compile_registry(
             render_registry=render_registry,
         )
     )
+    static_responder = StaticFileResponder(static_mounts) if static_mounts else None
 
     async def http_handler(scope: HTTPScope, receive: Receive, send: Send) -> None:
         direct = matcher.match_static(scope["method"], scope["path"])
         if direct is not None:
-            await direct(scope, receive, send, _EMPTY_PATH_PARAMS)
+            target_send = suppress_body_send(send) if scope["method"] == "HEAD" else send
+            await direct(scope, receive, target_send, _EMPTY_PATH_PARAMS)
             return
         match = matcher.match(scope["method"], scope["path"])
         if match.status == "matched" and match.target is not None:
-            await match.target(scope, receive, send, match.path_params)
+            target_send = suppress_body_send(send) if scope["method"] == "HEAD" else send
+            await match.target(scope, receive, target_send, match.path_params)
             return
         if match.status == "method_not_allowed":
             allow_header = ", ".join(match.allowed_methods)
@@ -776,6 +794,8 @@ def compile_registry(
                 headers={"Allow": allow_header},
                 error_code="method_not_allowed",
             )
+        if static_responder is not None and await static_responder.try_serve(scope, receive, send):
+            return
         raise HTTPException(404, "Not Found", error_code="not_found")
 
     return CompiledApplication(registry=registry, matcher=matcher, http_handler=http_handler)
@@ -1048,6 +1068,14 @@ def render_compiled_app_source(
     has_cors = app_settings is not None and app_settings.cors is not None
     has_sec_headers = app_settings is not None and app_settings.security_headers is not None
     has_middlewares = app_settings is not None and bool(app_settings.middlewares)
+    has_static_mounts = app_settings is not None and bool(app_settings.static_mounts)
+    if has_static_mounts and app_settings is not None:
+        for mount in app_settings.static_mounts:
+            if Path(mount.directory).is_absolute():
+                raise ConfigurationError(
+                    f"StaticMount directory {mount.directory!r} must be a project-relative path "
+                    "for portable AOT builds."
+                )
     has_rendering_config = default_render_mode is not None
     needs_send_html_bytes = any(
         effective_modes[idx] == "python" and _is_safe_html_type(r.return_annotation)
@@ -1092,6 +1120,7 @@ def render_compiled_app_source(
         "    parse_header_map,",
         "    parse_query_params,",
         "    read_request_body,",
+        "    suppress_body_send,",
         ")",
         "from shetabpy.http.request import Request",
         "from shetabpy.http.response import Response",
@@ -1107,6 +1136,8 @@ def render_compiled_app_source(
         lines.append(f"from shetabpy.rendering.html import {', '.join(html_imports)}")
     if has_rendering_config:
         lines.append("from shetabpy.rendering.types import RenderingConfig")
+    if has_static_mounts:
+        lines.append("from shetabpy.rendering.static import StaticFileResponder, StaticMount")
     if has_middlewares:
         lines.append("from shetabpy.http.middleware import Middleware")
     if has_cors or has_sec_headers:
@@ -1606,6 +1637,24 @@ def render_compiled_app_source(
             f"_DEFAULT_RENDERING = RenderingConfig(default_mode={default_render_mode!r})"
         )
         shetab_ctor_extra_args.append("rendering=_DEFAULT_RENDERING")
+    if has_static_mounts and app_settings is not None:
+        app_option_lines.append("_DEFAULT_STATIC_MOUNTS: tuple[StaticMount, ...] = (")
+        for mount in app_settings.static_mounts:
+            rel_dir = Path(mount.directory).as_posix()
+            app_option_lines.extend(
+                [
+                    "    StaticMount(",
+                    f"        url_prefix={mount.url_prefix!r},",
+                    f"        directory={rel_dir!r},",
+                    f"        html={mount.html!r},",
+                    f"        cache_control={mount.cache_control!r},",
+                    f"        immutable={mount.immutable!r},",
+                    "    ),",
+                ]
+            )
+        app_option_lines.append(")")
+        app_option_lines.append("_STATIC_RESPONDER = StaticFileResponder(_DEFAULT_STATIC_MOUNTS)")
+        shetab_ctor_extra_args.append("static_mounts=_DEFAULT_STATIC_MOUNTS")
 
     lines.extend(imports.render_imports())
     lines.append("")
@@ -1634,11 +1683,19 @@ def render_compiled_app_source(
                 ") -> None:",
                 "    direct = matcher.match_static(scope['method'], scope['path'])",
                 "    if direct is not None:",
-                "        await direct(scope, receive, send, _EMPTY_PATH_PARAMS)",
+                (
+                    "        target_send = "
+                    "suppress_body_send(send) if scope['method'] == 'HEAD' else send"
+                ),
+                "        await direct(scope, receive, target_send, _EMPTY_PATH_PARAMS)",
                 "        return",
                 "    match = matcher.match(scope['method'], scope['path'])",
                 "    if match.status == 'matched' and match.target is not None:",
-                "        await match.target(scope, receive, send, match.path_params)",
+                (
+                    "        target_send = "
+                    "suppress_body_send(send) if scope['method'] == 'HEAD' else send"
+                ),
+                "        await match.target(scope, receive, target_send, match.path_params)",
                 "        return",
                 "    if match.status == 'method_not_allowed':",
                 "        raise HTTPException(",
@@ -1647,6 +1704,14 @@ def render_compiled_app_source(
                 '            headers={"Allow": ", ".join(match.allowed_methods)},',
                 '            error_code="method_not_allowed",',
                 "        )",
+                *(
+                    [
+                        "    if await _STATIC_RESPONDER.try_serve(scope, receive, send):",
+                        "        return",
+                    ]
+                    if has_static_mounts
+                    else []
+                ),
                 "    raise HTTPException(404, 'Not Found', error_code='not_found')",
                 "",
                 "",
@@ -1691,11 +1756,19 @@ def render_compiled_app_source(
                 "    ) -> None:",
                 "        direct = matcher.match_static(scope['method'], scope['path'])",
                 "        if direct is not None:",
-                "            await direct(scope, receive, send, _EMPTY_PATH_PARAMS)",
+                (
+                    "            target_send = "
+                    "suppress_body_send(send) if scope['method'] == 'HEAD' else send"
+                ),
+                "            await direct(scope, receive, target_send, _EMPTY_PATH_PARAMS)",
                 "            return",
                 "        match = matcher.match(scope['method'], scope['path'])",
                 "        if match.status == 'matched' and match.target is not None:",
-                "            await match.target(scope, receive, send, match.path_params)",
+                (
+                    "            target_send = "
+                    "suppress_body_send(send) if scope['method'] == 'HEAD' else send"
+                ),
+                "            await match.target(scope, receive, target_send, match.path_params)",
                 "            return",
                 "        if match.status == 'method_not_allowed':",
                 "            raise HTTPException(",
@@ -1704,6 +1777,14 @@ def render_compiled_app_source(
                 '                headers={"Allow": ", ".join(match.allowed_methods)},',
                 '                error_code="method_not_allowed",',
                 "            )",
+                *(
+                    [
+                        "        if await _STATIC_RESPONDER.try_serve(scope, receive, send):",
+                        "            return",
+                    ]
+                    if has_static_mounts
+                    else []
+                ),
                 "        raise HTTPException(404, 'Not Found', error_code='not_found')",
                 "",
                 "    return Shetab(",

@@ -13,6 +13,12 @@ from shetabpy.rendering.html import (
     safe_json_for_script,
 )
 from shetabpy.rendering.registry import RenderRegistry
+from shetabpy.rendering.static import (
+    StaticFileResponder,
+    StaticMount,
+    guess_content_type,
+    serve_static_file,
+)
 from shetabpy.rendering.types import (
     HTML_RENDER_MODES,
     VALID_RENDER_MODES,
@@ -33,11 +39,15 @@ __all__ = [
     "RenderResult",
     "RenderingConfig",
     "SafeHTML",
+    "StaticFileResponder",
+    "StaticMount",
     "StreamingHTMLResponse",
     "dispatch_python_html_result",
     "escape_html",
+    "guess_content_type",
     "html_format",
     "render_html_error_page",
     "safe_html",
     "safe_json_for_script",
+    "serve_static_file",
 ]

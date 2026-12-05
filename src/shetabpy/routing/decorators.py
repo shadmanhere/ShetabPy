@@ -114,6 +114,31 @@ def GET(
     )
 
 
+def HEAD(
+    path: str,
+    *,
+    status_code: int = 200,
+    name: str | None = None,
+    tags: Sequence[str] = (),
+    summary: str | None = None,
+    description: str | None = None,
+    deprecated: bool = False,
+    render: RenderMode | None = None,
+) -> RouteDecorator:
+    """Declare an HTTP HEAD route."""
+    return route(
+        "HEAD",
+        path,
+        status_code=status_code,
+        name=name,
+        tags=tags,
+        summary=summary,
+        description=description,
+        deprecated=deprecated,
+        render=render,
+    )
+
+
 def POST(
     path: str,
     *,

@@ -97,6 +97,8 @@ from shetabpy.rendering import (
     RenderRegistry,
     RenderResult,
     SafeHTML,
+    StaticFileResponder,
+    StaticMount,
     StreamingHTMLResponse,
     escape_html,
     html_format,
@@ -106,6 +108,7 @@ from shetabpy.rendering import (
 from shetabpy.routing import (
     DELETE,
     GET,
+    HEAD,
     PATCH,
     POST,
     PUT,
@@ -125,6 +128,7 @@ __version__ = "0.1.0"
 __all__ = [
     "DELETE",
     "GET",
+    "HEAD",
     "HTML",
     "HTML_RENDER_MODES",
     "PATCH",
@@ -211,6 +215,8 @@ __all__ = [
     "ShetabConfig",
     "ShetabError",
     "ShutdownController",
+    "StaticFileResponder",
+    "StaticMount",
     "StreamingHTMLResponse",
     "StreamingResponse",
     "__version__",
