@@ -67,7 +67,7 @@ def _format_routes_table(routes: tuple[RouteDefinition, ...]) -> str:
     if not routes:
         return "No routes registered."
 
-    headers = ("METHOD", "PATH", "NAME", "STATUS", "MODE", "HANDLER")
+    headers = ("METHOD", "PATH", "NAME", "STATUS", "MODE", "RENDER", "HANDLER")
     rows = [
         (
             r.method,
@@ -75,6 +75,7 @@ def _format_routes_table(routes: tuple[RouteDefinition, ...]) -> str:
             r.name,
             str(r.status_code),
             "async" if r.is_async else "sync",
+            r.render_mode or "json",
             f"{r.handler_module}:{r.handler_qualname}",
         )
         for r in routes
@@ -150,6 +151,7 @@ def _cmd_routes(args: argparse.Namespace) -> int:
                 "name": r.name,
                 "status_code": r.status_code,
                 "async": r.is_async,
+                "render_mode": r.render_mode or "json",
                 "tags": list(r.tags),
                 "handler": f"{r.handler_module}:{r.handler_qualname}",
             }

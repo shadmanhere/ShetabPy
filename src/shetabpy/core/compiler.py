@@ -16,21 +16,37 @@ from uuid import UUID
 from pydantic import TypeAdapter, ValidationError
 
 from shetabpy.config import ShetabConfig
-from shetabpy.core.asgi import HTTPHandler, HTTPScope, Receive, Send, send_json_bytes
+from shetabpy.core.asgi import (
+    HTTPHandler,
+    HTTPScope,
+    Receive,
+    Send,
+    send_html_bytes,
+    send_json_bytes,
+)
+from shetabpy.core.context import set_active_render_mode
 from shetabpy.core.discovery import (
     AppBuildSettings,
     DiscoveryResult,
     discover_from_modules,
 )
-from shetabpy.core.metadata import ParamSpec, RouteDefinition
+from shetabpy.core.metadata import (
+    HTML_RENDER_MODES,
+    ParamSpec,
+    RenderMode,
+    RouteDefinition,
+)
 from shetabpy.di.container import UNSET, DIContainer
 from shetabpy.di.providers import token_label
 from shetabpy.di.resolver import DependencyGraph
 from shetabpy.di.scopes import Scope
-from shetabpy.exceptions import CompilationError, HTTPException
+from shetabpy.exceptions import CompilationError, ConfigurationError, HTTPException
 from shetabpy.http.headers import Headers, parse_cookies
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
+from shetabpy.rendering.html import SafeHTML, dispatch_python_html_result
+from shetabpy.rendering.registry import RenderRegistry
+from shetabpy.rendering.types import RenderEngine, RenderResult
 from shetabpy.routing.matching import RouteMatcher
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
@@ -324,8 +340,41 @@ class CompiledApplication:
     http_handler: HTTPHandler
 
 
+def _unwrap_annotated_type(annotation: object) -> object:
+    current = annotation
+    while get_origin(current) is not None and str(get_origin(current)) == "typing.Annotated":
+        args = get_args(current)
+        if not args:
+            break
+        current = args[0]
+    return current
+
+
 def _is_response_type(annotation: object) -> bool:
-    return isinstance(annotation, type) and issubclass(annotation, Response)
+    unwrapped = _unwrap_annotated_type(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, Response):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and all(_is_response_type(arg) for arg in args)
+    return False
+
+
+def _is_safe_html_type(annotation: object) -> bool:
+    unwrapped = _unwrap_annotated_type(annotation)
+    return isinstance(unwrapped, type) and issubclass(unwrapped, SafeHTML)
+
+
+def _is_render_return_type(annotation: object) -> bool:
+    unwrapped = _unwrap_annotated_type(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, (Response, SafeHTML, RenderResult)):
+        return True
+    origin = get_origin(unwrapped)
+    if origin in (Union, UnionType):
+        args = get_args(unwrapped)
+        return bool(args) and all(_is_render_return_type(arg) for arg in args)
+    return False
 
 
 def _build_specialized_route_handler(
@@ -333,6 +382,7 @@ def _build_specialized_route_handler(
     *,
     container: DIContainer | None = None,
     max_body_bytes: int,
+    render_registry: RenderRegistry | None = None,
 ) -> _CompiledDispatchFn:
     has_route_di = bool(route_def.di_params)
     has_ctrl_di = bool(route_def.controller_di_params)
@@ -343,6 +393,25 @@ def _build_specialized_route_handler(
             f"Route {route_def.method} {route_def.normalized_path!r} uses DI, "
             "but no DIContainer was provided to the compiler."
         )
+
+    default_render_mode: RenderMode | None = (
+        render_registry.default_mode if render_registry is not None else None
+    )
+    effective_mode: RenderMode | None = (
+        route_def.render_mode if route_def.render_mode is not None else default_render_mode
+    )
+    render_engine: RenderEngine | None = None
+    use_builtin_python = False
+    if effective_mode in HTML_RENDER_MODES:
+        assert effective_mode is not None
+        active_registry = render_registry if render_registry is not None else RenderRegistry()
+        render_engine = active_registry.require(effective_mode)
+        use_builtin_python = (
+            effective_mode == "python" and active_registry.is_builtin_python_renderer()
+        )
+    needs_render_mode_ctx = (effective_mode in HTML_RENDER_MODES) or (
+        effective_mode == "json" and default_render_mode in HTML_RENDER_MODES
+    )
 
     static_controller_instance = (
         route_def.controller_cls()
@@ -365,12 +434,13 @@ def _build_specialized_route_handler(
         if route_def.form_param is not None
         else None
     )
-    returns_response = _is_response_type(route_def.return_annotation)
+    returns_render = _is_render_return_type(route_def.return_annotation)
     response_adapter: TypeAdapter[object] | None = (
         TypeAdapter(cast("type[object]", route_def.return_annotation))
         if route_def.return_annotation is not inspect.Signature.empty
         and route_def.return_annotation is not NoneType
-        and not returns_response
+        and not returns_render
+        and effective_mode not in HTML_RENDER_MODES
         else None
     )
     fallback_adapter: TypeAdapter[object] = TypeAdapter(object)
@@ -398,6 +468,36 @@ def _build_specialized_route_handler(
     )
     adapter = response_adapter if response_adapter is not None else fallback_adapter
 
+    async def _send_result(
+        result: object,
+        scope: HTTPScope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        if render_engine is None:
+            if isinstance(result, Response):
+                await result(scope, receive, send)
+                return
+            encoded = adapter.dump_json(result)
+            await send_json_bytes(send, status_code, encoded)
+            return
+        if use_builtin_python:
+            if isinstance(result, Response):
+                await result(scope, receive, send)
+                return
+            if isinstance(result, SafeHTML):
+                await send_html_bytes(send, status_code, result.value.encode("utf-8"))
+                return
+            await dispatch_python_html_result(result, scope, receive, send, status_code)
+            return
+        await render_engine.render(
+            result,
+            scope=scope,
+            receive=receive,
+            send=send,
+            status_code=status_code,
+        )
+
     if not needs_di and not has_http_params:
 
         async def _dispatch_no_params(
@@ -407,15 +507,20 @@ def _build_specialized_route_handler(
             path_params: dict[str, str],
         ) -> None:
             del path_params
+            if needs_render_mode_ctx:
+                set_active_render_mode(effective_mode)
             if is_async:
                 result = await cast("Awaitable[object]", raw_callable())
             else:
                 result = await asyncio.to_thread(raw_callable)
-            if isinstance(result, Response):
-                await result(scope, receive, send)
+            if render_engine is None:
+                if isinstance(result, Response):
+                    await result(scope, receive, send)
+                    return
+                encoded = adapter.dump_json(result)
+                await send_json_bytes(send, status_code, encoded)
                 return
-            encoded = adapter.dump_json(result)
-            await send_json_bytes(send, status_code, encoded)
+            await _send_result(result, scope, receive, send)
 
         return _dispatch_no_params
 
@@ -553,6 +658,8 @@ def _build_specialized_route_handler(
         send: Send,
         path_params: dict[str, str],
     ) -> None:
+        if needs_render_mode_ctx:
+            set_active_render_mode(effective_mode)
         kwargs = await _extract_http_kwargs(scope, receive, path_params) if has_http_params else {}
 
         if not needs_di:
@@ -560,11 +667,14 @@ def _build_specialized_route_handler(
                 result = await cast("Awaitable[object]", raw_callable(**kwargs))
             else:
                 result = await asyncio.to_thread(raw_callable, **kwargs)
-            if isinstance(result, Response):
-                await result(scope, receive, send)
+            if render_engine is None:
+                if isinstance(result, Response):
+                    await result(scope, receive, send)
+                    return
+                encoded = adapter.dump_json(result)
+                await send_json_bytes(send, status_code, encoded)
                 return
-            encoded = adapter.dump_json(result)
-            await send_json_bytes(send, status_code, encoded)
+            await _send_result(result, scope, receive, send)
             return
 
         assert container is not None
@@ -590,11 +700,14 @@ def _build_specialized_route_handler(
                 result = await cast("Awaitable[object]", target_callable(**kwargs))
             else:
                 result = await asyncio.to_thread(target_callable, **kwargs)
-            if isinstance(result, Response):
-                await result(scope, receive, send)
+            if render_engine is None:
+                if isinstance(result, Response):
+                    await result(scope, receive, send)
+                    return
+                encoded = adapter.dump_json(result)
+                await send_json_bytes(send, status_code, encoded)
                 return
-            encoded = adapter.dump_json(result)
-            await send_json_bytes(send, status_code, encoded)
+            await _send_result(result, scope, receive, send)
             return
 
         encoded_fallback: bytes | None = None
@@ -614,10 +727,14 @@ def _build_specialized_route_handler(
                 result = await cast("Awaitable[object]", target_callable(**kwargs))
             else:
                 result = await asyncio.to_thread(target_callable, **kwargs)
-            if isinstance(result, Response):
-                await result(scope, receive, send)
+            if render_engine is None:
+                if isinstance(result, Response):
+                    await result(scope, receive, send)
+                    return
+                encoded_fallback = adapter.dump_json(result)
+            else:
+                await _send_result(result, scope, receive, send)
                 return
-            encoded_fallback = adapter.dump_json(result)
 
         await send_json_bytes(send, status_code, encoded_fallback)
 
@@ -629,6 +746,7 @@ def compile_registry(
     *,
     container: DIContainer | None = None,
     max_body_bytes: int = 1_048_576,
+    render_registry: RenderRegistry | None = None,
 ) -> CompiledApplication:
     """Compile a frozen RouteRegistry into an O(1)+trie ASGI HTTPHandler."""
     registry.freeze()
@@ -637,6 +755,7 @@ def compile_registry(
             route_def,
             container=container,
             max_body_bytes=max_body_bytes,
+            render_registry=render_registry,
         )
     )
 
@@ -903,6 +1022,24 @@ def render_compiled_app_source(
 ) -> str:
     """Generate deterministic Python source code for pre-wired AOT request dispatch."""
     routes = registry.freeze()
+    default_render_mode: RenderMode | None = (
+        app_settings.rendering.default_mode
+        if app_settings is not None and app_settings.rendering is not None
+        else None
+    )
+    effective_modes: list[RenderMode | None] = []
+    for route_def in routes:
+        eff_mode = (
+            route_def.render_mode if route_def.render_mode is not None else default_render_mode
+        )
+        if eff_mode in ("template", "react", "ssg"):
+            raise ConfigurationError(
+                f"AOT compilation for route {route_def.method} {route_def.normalized_path!r} "
+                f"with render={eff_mode!r} is not supported yet; "
+                "support is scheduled for Phases 3-5."
+            )
+        effective_modes.append(eff_mode)
+
     has_di_providers = di_graph is not None and any(
         spec.kind != "instance" for spec in di_graph.providers.values()
     )
@@ -911,8 +1048,27 @@ def render_compiled_app_source(
     has_cors = app_settings is not None and app_settings.cors is not None
     has_sec_headers = app_settings is not None and app_settings.security_headers is not None
     has_middlewares = app_settings is not None and bool(app_settings.middlewares)
+    has_rendering_config = default_render_mode is not None
+    needs_send_html_bytes = any(
+        effective_modes[idx] == "python" and _is_safe_html_type(r.return_annotation)
+        for idx, r in enumerate(routes)
+    )
+    needs_dispatch_python_html = any(
+        effective_modes[idx] == "python"
+        and not _is_response_type(r.return_annotation)
+        and not _is_safe_html_type(r.return_annotation)
+        for idx, r in enumerate(routes)
+    )
+    has_render_mode_ctx = any(
+        (mode in HTML_RENDER_MODES) or (mode == "json" and default_render_mode in HTML_RENDER_MODES)
+        for mode in effective_modes
+    )
 
     imports = _ImportTracker()
+    asgi_imports = ["HTTPScope", "Receive", "Send"]
+    if needs_send_html_bytes:
+        asgi_imports.append("send_html_bytes")
+    asgi_imports.append("send_json_bytes")
     lines: list[str] = [
         '"""Auto-generated by `shetabpy build`. Do not edit manually."""',
         "",
@@ -926,7 +1082,7 @@ def render_compiled_app_source(
         "",
         "from shetabpy.application import Shetab",
         "from shetabpy.config import ShetabConfig",
-        "from shetabpy.core.asgi import HTTPScope, Receive, Send, send_json_bytes",
+        f"from shetabpy.core.asgi import {', '.join(asgi_imports)}",
         "from shetabpy.core.compiler import (",
         "    coerce_bool,",
         "    coerce_float,",
@@ -940,6 +1096,17 @@ def render_compiled_app_source(
         "from shetabpy.http.request import Request",
         "from shetabpy.http.response import Response",
     ]
+    if has_render_mode_ctx:
+        lines.append("from shetabpy.core.context import set_active_render_mode")
+    if needs_send_html_bytes or needs_dispatch_python_html:
+        html_imports: list[str] = []
+        if needs_send_html_bytes:
+            html_imports.append("SafeHTML")
+        if needs_dispatch_python_html:
+            html_imports.append("dispatch_python_html_result")
+        lines.append(f"from shetabpy.rendering.html import {', '.join(html_imports)}")
+    if has_rendering_config:
+        lines.append("from shetabpy.rendering.types import RenderingConfig")
     if has_middlewares:
         lines.append("from shetabpy.http.middleware import Middleware")
     if has_cors or has_sec_headers:
@@ -1001,6 +1168,11 @@ def render_compiled_app_source(
     controller_aliases: dict[type[object], str] = {}
 
     for idx, route_def in enumerate(routes):
+        effective_mode = effective_modes[idx]
+        is_python_html_route = effective_mode == "python"
+        route_sets_render_ctx = (effective_mode in HTML_RENDER_MODES) or (
+            effective_mode == "json" and default_render_mode in HTML_RENDER_MODES
+        )
         has_ctrl_di = bool(route_def.controller_di_params)
         has_route_di = bool(route_def.di_params)
         route_needs_di = has_ctrl_di or has_route_di
@@ -1055,8 +1227,10 @@ def render_compiled_app_source(
             )
 
         returns_response = _is_response_type(route_def.return_annotation)
+        returns_safe_html = _is_safe_html_type(route_def.return_annotation)
+        returns_render = _is_render_return_type(route_def.return_annotation)
         resp_adapter_name: str | None = None
-        if not returns_response:
+        if not is_python_html_route and not returns_render:
             resp_adapter_name = f"_RESP_ADAPTER_{idx}"
             if (
                 route_def.return_annotation is not inspect.Signature.empty
@@ -1084,6 +1258,8 @@ def render_compiled_app_source(
                 f"{indent[:-4] if has_di else ''}) -> None:",
             ]
         )
+        if route_sets_render_ctx:
+            handler_lines.append(f"{indent}set_active_render_mode({effective_mode!r})")
 
         call_args: list[str] = []
         for p_spec in route_def.path_params:
@@ -1279,7 +1455,23 @@ def render_compiled_app_source(
                     + (f", {joined_args}" if joined_args else "")
                     + ")"
                 )
-            if returns_response or resp_adapter_name is None:
+            if is_python_html_route:
+                if returns_response:
+                    handler_lines.append(
+                        f"{indent}await cast('Response', _result)(scope, receive, send)"
+                    )
+                elif returns_safe_html:
+                    handler_lines.append(
+                        f"{indent}await send_html_bytes("
+                        f"send, {route_def.status_code}, "
+                        f"cast(SafeHTML, _result).value.encode('utf-8'))"
+                    )
+                else:
+                    handler_lines.append(
+                        f"{indent}await dispatch_python_html_result("
+                        f"_result, scope, receive, send, {route_def.status_code})"
+                    )
+            elif returns_response or resp_adapter_name is None:
                 handler_lines.append(
                     f"{indent}await cast('Response', _result)(scope, receive, send)"
                 )
@@ -1310,7 +1502,32 @@ def render_compiled_app_source(
                     + (f", {joined_args}" if joined_args else "")
                     + ")"
                 )
-            if returns_response or resp_adapter_name is None:
+            if is_python_html_route:
+                if returns_response:
+                    handler_lines.extend(
+                        [
+                            f"{indent}await cast('Response', _result)(scope, receive, send)",
+                            "",
+                        ]
+                    )
+                elif returns_safe_html:
+                    handler_lines.extend(
+                        [
+                            f"{indent}await send_html_bytes("
+                            f"send, {route_def.status_code}, "
+                            f"cast(SafeHTML, _result).value.encode('utf-8'))",
+                            "",
+                        ]
+                    )
+                else:
+                    handler_lines.extend(
+                        [
+                            f"{indent}await dispatch_python_html_result("
+                            f"_result, scope, receive, send, {route_def.status_code})",
+                            "",
+                        ]
+                    )
+            elif returns_response or resp_adapter_name is None:
                 handler_lines.extend(
                     [
                         f"{indent}await cast('Response', _result)(scope, receive, send)",
@@ -1384,6 +1601,11 @@ def render_compiled_app_source(
                 app_option_lines.append(f"    {expr},")
             app_option_lines.append(")")
             shetab_ctor_extra_args.append("middlewares=_DEFAULT_MIDDLEWARES")
+    if has_rendering_config:
+        app_option_lines.append(
+            f"_DEFAULT_RENDERING = RenderingConfig(default_mode={default_render_mode!r})"
+        )
+        shetab_ctor_extra_args.append("rendering=_DEFAULT_RENDERING")
 
     lines.extend(imports.render_imports())
     lines.append("")
@@ -1573,6 +1795,7 @@ def render_manifest_json(
                 "query_params": [q.name for q in route_def.query_params],
                 "di_params": [token_label(d.annotation) for d in route_def.di_params],
                 "has_body": route_def.body_param is not None,
+                "render_mode": route_def.render_mode or "json",
                 "source_file": route_def.source_file,
             }
             for route_def in routes

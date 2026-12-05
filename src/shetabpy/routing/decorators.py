@@ -9,8 +9,10 @@ from shetabpy.core.metadata import (
     CONTROLLER_META_ATTR,
     ROUTE_META_ATTR,
     VALID_HTTP_METHODS,
+    VALID_RENDER_MODES,
     ControllerMetadata,
     HTTPMethod,
+    RenderMode,
     RouteMetadata,
 )
 from shetabpy.exceptions import RouteValidationError
@@ -37,6 +39,17 @@ def _validate_http_method(method: str) -> HTTPMethod:
     return cast("HTTPMethod", normalized)
 
 
+def _validate_render_mode(render: str | None) -> RenderMode | None:
+    if render is None:
+        return None
+    normalized = render.strip().lower()
+    if normalized not in VALID_RENDER_MODES:
+        raise RouteValidationError(
+            f"Invalid render mode {render!r}. Expected one of {sorted(VALID_RENDER_MODES)}."
+        )
+    return cast("RenderMode", normalized)
+
+
 def route(
     method: str,
     path: str,
@@ -47,9 +60,11 @@ def route(
     summary: str | None = None,
     description: str | None = None,
     deprecated: bool = False,
+    render: RenderMode | None = None,
 ) -> RouteDecorator:
     """Attach immutable RouteMetadata to a handler function without mutating global state."""
     validated_method = _validate_http_method(method)
+    validated_render = _validate_render_mode(render)
     if status_code < 100 or status_code > 599:
         raise RouteValidationError(
             f"Invalid HTTP status_code {status_code} for route {validated_method} {path!r}."
@@ -63,6 +78,7 @@ def route(
         summary=summary,
         description=description,
         deprecated=deprecated,
+        render=validated_render,
     )
 
     def decorator[TFunc: Callable[..., object]](func: TFunc) -> TFunc:
@@ -82,6 +98,7 @@ def GET(
     summary: str | None = None,
     description: str | None = None,
     deprecated: bool = False,
+    render: RenderMode | None = None,
 ) -> RouteDecorator:
     """Declare an HTTP GET route."""
     return route(
@@ -93,6 +110,7 @@ def GET(
         summary=summary,
         description=description,
         deprecated=deprecated,
+        render=render,
     )
 
 
@@ -105,6 +123,7 @@ def POST(
     summary: str | None = None,
     description: str | None = None,
     deprecated: bool = False,
+    render: RenderMode | None = None,
 ) -> RouteDecorator:
     """Declare an HTTP POST route."""
     return route(
@@ -116,6 +135,7 @@ def POST(
         summary=summary,
         description=description,
         deprecated=deprecated,
+        render=render,
     )
 
 
@@ -128,6 +148,7 @@ def PUT(
     summary: str | None = None,
     description: str | None = None,
     deprecated: bool = False,
+    render: RenderMode | None = None,
 ) -> RouteDecorator:
     """Declare an HTTP PUT route."""
     return route(
@@ -139,6 +160,7 @@ def PUT(
         summary=summary,
         description=description,
         deprecated=deprecated,
+        render=render,
     )
 
 
@@ -151,6 +173,7 @@ def PATCH(
     summary: str | None = None,
     description: str | None = None,
     deprecated: bool = False,
+    render: RenderMode | None = None,
 ) -> RouteDecorator:
     """Declare an HTTP PATCH route."""
     return route(
@@ -162,6 +185,7 @@ def PATCH(
         summary=summary,
         description=description,
         deprecated=deprecated,
+        render=render,
     )
 
 
@@ -174,6 +198,7 @@ def DELETE(
     summary: str | None = None,
     description: str | None = None,
     deprecated: bool = False,
+    render: RenderMode | None = None,
 ) -> RouteDecorator:
     """Declare an HTTP DELETE route."""
     return route(
@@ -185,6 +210,7 @@ def DELETE(
         summary=summary,
         description=description,
         deprecated=deprecated,
+        render=render,
     )
 
 

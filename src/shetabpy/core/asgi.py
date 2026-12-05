@@ -130,6 +130,37 @@ async def send_json_bytes(
     )
 
 
+async def send_html_bytes(
+    send: Send,
+    status: int,
+    body: bytes,
+    *,
+    extra_headers: ASGIHeaders = (),
+) -> None:
+    """Send an HTML ASGI response from pre-encoded UTF-8 bytes."""
+    if not extra_headers:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"text/html; charset=utf-8"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+        return
+
+    await send_bytes(
+        send,
+        status,
+        body,
+        content_type=b"text/html; charset=utf-8",
+        extra_headers=extra_headers,
+    )
+
+
 async def send_text(
     send: Send,
     status: int,

@@ -17,6 +17,7 @@ from typing import cast
 from shetabpy.di.providers import get_provider_metadata, get_service_metadata
 from shetabpy.exceptions import CompilationError
 from shetabpy.http.security import CORSConfig, SecurityHeadersConfig
+from shetabpy.rendering.types import RenderingConfig
 from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.router import Router
 
@@ -56,6 +57,7 @@ class AppBuildSettings:
     middlewares: tuple[MiddlewareRef, ...] = ()
     app_name: str | None = None
     max_request_body_bytes: int | None = None
+    rendering: RenderingConfig | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,12 +143,19 @@ def _extract_app_settings(
     app_name = app_name_raw if isinstance(app_name_raw, str) else None
     max_body_raw = getattr(cfg_obj, "max_request_body_bytes", None)
     max_body = max_body_raw if isinstance(max_body_raw, int) else None
+    rendering_raw = getattr(app_obj, "rendering_config", None)
+    rendering = (
+        rendering_raw
+        if isinstance(rendering_raw, RenderingConfig) and rendering_raw.default_mode is not None
+        else None
+    )
     return AppBuildSettings(
         cors=cors,
         security_headers=security_headers,
         middlewares=tuple(mw_refs),
         app_name=app_name,
         max_request_body_bytes=max_body,
+        rendering=rendering,
     )
 
 

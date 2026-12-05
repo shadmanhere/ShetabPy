@@ -19,6 +19,7 @@ from shetabpy.core.asgi import (
     Send,
     encode_headers,
     extract_header,
+    send_html_bytes,
     send_json_bytes,
 )
 from shetabpy.core.compiler import (
@@ -29,14 +30,22 @@ from shetabpy.core.compiler import (
 from shetabpy.core.context import (
     AppState,
     RequestContext,
+    get_active_render_mode,
+    reset_active_render_mode,
     reset_request_context,
+    set_active_render_mode,
     set_request_context,
 )
 from shetabpy.core.discovery import discover_caller_module
 from shetabpy.core.lifecycle import LifecycleHook, LifecycleManager
-from shetabpy.core.metadata import RouteDefinition
+from shetabpy.core.metadata import HTML_RENDER_MODES, RouteDefinition
 from shetabpy.di.container import DIContainer, OverrideHandle
-from shetabpy.exceptions import HTTPException, RouteValidationError, serialize_error
+from shetabpy.exceptions import (
+    ConfigurationError,
+    HTTPException,
+    RouteValidationError,
+    serialize_error,
+)
 from shetabpy.http.middleware import Middleware, build_middleware_chain
 from shetabpy.http.security import (
     CORSConfig,
@@ -46,6 +55,9 @@ from shetabpy.http.security import (
     security_headers_middleware,
 )
 from shetabpy.logging import configure_logging
+from shetabpy.rendering.html import render_html_error_page
+from shetabpy.rendering.registry import RenderRegistry
+from shetabpy.rendering.types import RenderingConfig
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
 
@@ -73,6 +85,8 @@ class Shetab:
         middlewares: Sequence[Middleware] | None = None,
         cors: CORSConfig | None = None,
         security_headers: SecurityHeadersConfig | None = None,
+        rendering: RenderingConfig | None = None,
+        render_registry: RenderRegistry | None = None,
         auto_discover: bool = True,
     ) -> None:
         if config is None:
@@ -100,6 +114,17 @@ class Shetab:
         self._middlewares: list[Middleware] = list(middlewares or ())
         self._cors_config: CORSConfig | None = cors
         self._security_headers_config: SecurityHeadersConfig | None = security_headers
+        if (
+            rendering is not None
+            and render_registry is not None
+            and rendering != render_registry.config
+        ):
+            raise ConfigurationError(
+                "Cannot pass conflicting `rendering` and `render_registry` configurations."
+            )
+        self._render_registry: RenderRegistry = (
+            render_registry if render_registry is not None else RenderRegistry(config=rendering)
+        )
         self._compiled: CompiledApplication | None = None
         self._req_id_prefix: str = uuid4().hex[:16]
         self._req_counter: itertools.count[int] = itertools.count(1)
@@ -175,6 +200,7 @@ class Shetab:
             registry,
             container=self.container,
             max_body_bytes=self.config.max_request_body_bytes,
+            render_registry=self._render_registry,
         )
         self._compiled = compiled
         self._http_handler = compiled.http_handler
@@ -205,6 +231,16 @@ class Shetab:
     def middlewares(self) -> tuple[Middleware, ...]:
         """Return registered custom ASGI middlewares."""
         return tuple(self._middlewares)
+
+    @property
+    def rendering_config(self) -> RenderingConfig:
+        """Return the instance-scoped RenderingConfig for this application."""
+        return self._render_registry.config
+
+    @property
+    def render_registry(self) -> RenderRegistry:
+        """Return the instance-scoped RenderRegistry for this application."""
+        return self._render_registry
 
     def add_middleware(self, middleware: Middleware) -> Middleware:
         """Register an ASGI middleware and rebuild the precomputed pipeline before startup."""
@@ -369,11 +405,13 @@ class Shetab:
             path=scope["path"],
         )
         token = set_request_context(context)
+        render_token = set_active_render_mode(self._render_registry.default_mode)
         try:
             await self._pipeline(scope, receive, send)
         except Exception as exc:
             await self._handle_exception(scope, exc, send, request_id)
         finally:
+            reset_active_render_mode(render_token)
             reset_request_context(token)
 
     def _resolve_exception_handler(self, exc: Exception) -> ExceptionHandler | None:
@@ -408,7 +446,23 @@ class Shetab:
                 )
                 exc = handler_exc
 
+        use_html_error = get_active_render_mode() in HTML_RENDER_MODES
+
         if isinstance(exc, HTTPException):
+            extra_headers = encode_headers(exc.headers)
+            if use_html_error:
+                html_body = render_html_error_page(
+                    exc.status_code,
+                    exc.detail,
+                    code=exc.error_code,
+                )
+                await send_html_bytes(
+                    send,
+                    exc.status_code,
+                    html_body,
+                    extra_headers=extra_headers,
+                )
+                return
             body = serialize_error(
                 exc.status_code,
                 exc.detail,
@@ -418,7 +472,7 @@ class Shetab:
                 send,
                 exc.status_code,
                 body,
-                extra_headers=encode_headers(exc.headers),
+                extra_headers=extra_headers,
             )
             return
 
@@ -428,6 +482,15 @@ class Shetab:
             exc_info=exc,
         )
         debug_detail = f"{type(exc).__name__}: {exc}" if self.config.expose_error_details else None
+        if use_html_error:
+            html_body = render_html_error_page(
+                500,
+                "Internal Server Error",
+                code="internal_server_error",
+                debug_detail=debug_detail,
+            )
+            await send_html_bytes(send, 500, html_body)
+            return
         body = serialize_error(
             500,
             "Internal Server Error",

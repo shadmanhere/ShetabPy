@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from shetabpy.core.metadata import RouteMetadata
+from shetabpy.core.metadata import RenderMode, RouteMetadata
 from shetabpy.exceptions import RouteValidationError
 from shetabpy.routing.decorators import RouteDecorator, get_route_metadata, route
 from shetabpy.routing.matching import join_paths
@@ -58,6 +58,7 @@ class Router:
         summary: str | None = None,
         description: str | None = None,
         deprecated: bool = False,
+        render: RenderMode | None = None,
     ) -> RouteDecorator:
         base_decorator = route(
             method,
@@ -68,6 +69,7 @@ class Router:
             summary=summary,
             description=description,
             deprecated=deprecated,
+            render=render,
         )
 
         def decorator[TFunc: Callable[..., object]](func: TFunc) -> TFunc:
@@ -87,6 +89,7 @@ class Router:
         summary: str | None = None,
         description: str | None = None,
         deprecated: bool = False,
+        render: RenderMode | None = None,
     ) -> RouteDecorator:
         """Register a GET route on this router."""
         return self._make_decorator(
@@ -98,6 +101,7 @@ class Router:
             summary=summary,
             description=description,
             deprecated=deprecated,
+            render=render,
         )
 
     def post(
@@ -110,6 +114,7 @@ class Router:
         summary: str | None = None,
         description: str | None = None,
         deprecated: bool = False,
+        render: RenderMode | None = None,
     ) -> RouteDecorator:
         """Register a POST route on this router."""
         return self._make_decorator(
@@ -121,6 +126,7 @@ class Router:
             summary=summary,
             description=description,
             deprecated=deprecated,
+            render=render,
         )
 
     def put(
@@ -133,6 +139,7 @@ class Router:
         summary: str | None = None,
         description: str | None = None,
         deprecated: bool = False,
+        render: RenderMode | None = None,
     ) -> RouteDecorator:
         """Register a PUT route on this router."""
         return self._make_decorator(
@@ -144,6 +151,7 @@ class Router:
             summary=summary,
             description=description,
             deprecated=deprecated,
+            render=render,
         )
 
     def patch(
@@ -156,6 +164,7 @@ class Router:
         summary: str | None = None,
         description: str | None = None,
         deprecated: bool = False,
+        render: RenderMode | None = None,
     ) -> RouteDecorator:
         """Register a PATCH route on this router."""
         return self._make_decorator(
@@ -167,6 +176,7 @@ class Router:
             summary=summary,
             description=description,
             deprecated=deprecated,
+            render=render,
         )
 
     def delete(
@@ -179,6 +189,7 @@ class Router:
         summary: str | None = None,
         description: str | None = None,
         deprecated: bool = False,
+        render: RenderMode | None = None,
     ) -> RouteDecorator:
         """Register a DELETE route on this router."""
         return self._make_decorator(
@@ -190,6 +201,7 @@ class Router:
             summary=summary,
             description=description,
             deprecated=deprecated,
+            render=render,
         )
 
     def iter_entries(

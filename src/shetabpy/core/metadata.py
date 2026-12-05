@@ -9,6 +9,10 @@ from typing import Literal
 HTTPMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
 VALID_HTTP_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 
+RenderMode = Literal["json", "python", "template", "react", "ssg"]
+VALID_RENDER_MODES: frozenset[str] = frozenset({"json", "python", "template", "react", "ssg"})
+HTML_RENDER_MODES: frozenset[str] = frozenset({"python", "template", "react", "ssg"})
+
 ROUTE_META_ATTR = "__shetab_meta__"
 CONTROLLER_META_ATTR = "__shetab_controller_meta__"
 
@@ -25,6 +29,7 @@ class RouteMetadata:
     summary: str | None = None
     description: str | None = None
     deprecated: bool = False
+    render: RenderMode | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,3 +86,4 @@ class RouteDefinition:
     router_name: str | None = None
     router_entry_index: int | None = None
     source_file: str | None = None
+    render_mode: RenderMode | None = None
