@@ -46,6 +46,20 @@ ShetabPy is an open-source Python framework by Desi Script, inspired by the deve
 
 ShetabPy targets **Python 3.12+** and uses [`uv`](https://docs.astral.sh/uv/) (plus `git` while pre-PyPI).
 
+### Install Standalone `shetabpy` CLI
+
+**Windows (PowerShell):**
+```powershell
+irm https://github.com/shadmanhere/ShetabPy/releases/latest/download/install.ps1 | iex
+```
+
+**macOS / Linux:**
+```bash
+curl -fsSL https://github.com/shadmanhere/ShetabPy/releases/latest/download/install.sh | sh
+```
+
+Or download `shetabpy-windows-x86_64.exe` / `shetabpy-<version>-setup.exe` directly from the [GitHub Releases](https://github.com/shadmanhere/ShetabPy/releases) page. When run inside a project with `.venv`, project-scoped commands (`build`, `dev`, `start`, `check`, `routes`, `generate types`) automatically delegate to `.venv` so your app dependencies resolve cleanly.
+
 ### Scaffold a New Project (No Repo Clone Needed)
 
 ```bash

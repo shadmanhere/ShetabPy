@@ -13,3 +13,4 @@ htmlcov/
 .env
 node_modules/
 .vite/
+*.spec
