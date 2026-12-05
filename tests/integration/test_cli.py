@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 from shetabpy.cli.main import main
+from shetabpy.config import ShetabConfig
+from shetabpy.database import DatabaseConfig
 
 
 def _create_cli_app_module(root: Path, mod_name: str, *, duplicate: bool = False) -> None:
@@ -279,11 +282,15 @@ def test_cli_dev_start_and_new_commands(
 
     proj_dir = tmp_path / "demo-api"
     assert (proj_dir / "pyproject.toml").is_file()
+    assert (proj_dir / ".env.example").is_file()
     assert (proj_dir / "src" / "demo_api" / "routes.py").is_file()
     for file_path in proj_dir.rglob("*"):
         if file_path.is_file():
             content = file_path.read_text(encoding="utf-8")
-            assert not re.search(r"(?:[A-Za-z]:[/\\]|/Users/|/home/)", content)
+            assert not re.search(
+                r"(?:(?<![A-Za-z0-9_+.-])[A-Za-z]:(?:\\|/(?!/))|/Users/|/home/)",
+                content,
+            )
 
     # Rejects path-traversal / non-simple project names.
     assert main(["new", "../escape"]) == 1
@@ -333,3 +340,68 @@ def test_cli_dev_start_and_new_commands(
     assert dev_profile.reload_dirs == (".shetab",)
     assert dev_profile.port == 8088
     assert dev_factory is True
+
+
+def test_cli_new_generates_documented_env_example(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert main(["new", "env-api"]) == 0
+    capsys.readouterr()
+
+    proj_dir = tmp_path / "env-api"
+    env_example_path = proj_dir / ".env.example"
+    assert env_example_path.is_file()
+
+    lines = env_example_path.read_text(encoding="utf-8").splitlines()
+    parsed: dict[str, str] = {}
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        assert "=" in stripped, f"Expected KEY=VALUE line, got: {stripped!r}"
+        key, value = stripped.split("=", 1)
+        assert idx > 0 and lines[idx - 1].strip().startswith("#"), (
+            f"Key {key!r} must have an explanatory comment immediately above it."
+        )
+        assert lines[idx - 1].lstrip("#").strip(), f"Comment above key {key!r} must not be empty."
+        parsed[key] = value
+
+    expected_keys = (
+        {f"SHETAB_{name.upper()}" for name in ShetabConfig.model_fields}
+        | {"SHETAB_COMPILED_APP"}
+        | {f"SHETAB_DB_{name.upper()}" for name in DatabaseConfig.model_fields}
+    )
+    assert set(parsed) == expected_keys
+    assert parsed["SHETAB_COMPILED_APP"] == ".shetab/compiled_app.py"
+
+    for env_key in list(os.environ):
+        if env_key.startswith("SHETAB_"):
+            monkeypatch.delenv(env_key, raising=False)
+
+    (proj_dir / ".env").write_text(env_example_path.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.chdir(proj_dir)
+
+    app_cfg = ShetabConfig()
+    assert app_cfg.app_name == "env-api"
+    assert app_cfg.environment == "development"
+    assert app_cfg.debug is False
+    assert app_cfg.host == "127.0.0.1"
+    assert app_cfg.port == 8000
+    assert app_cfg.workers == 1
+    assert app_cfg.log_level == "INFO"
+    assert app_cfg.log_format == "text"
+    assert app_cfg.max_request_body_bytes == 1_048_576
+
+    db_cfg = DatabaseConfig()
+    assert db_cfg.url == "sqlite+aiosqlite:///:memory:"
+    assert db_cfg.echo is False
+    assert db_cfg.pool_size == 5
+    assert db_cfg.max_overflow == 10
+    assert db_cfg.pool_timeout == 30.0
+    assert db_cfg.pool_recycle == 1800
+    assert db_cfg.pool_pre_ping is True
+    assert db_cfg.use_null_pool is False
+    assert db_cfg.auto_commit is False

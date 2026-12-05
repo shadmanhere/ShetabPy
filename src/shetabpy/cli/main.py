@@ -310,6 +310,93 @@ def _is_shetabpy_source_checkout(directory: Path) -> bool:
     return project.get("name") == "shetabpy"
 
 
+def _render_env_example(app_name: str) -> str:
+    """Render a documented `.env.example` covering all ShetabPy configuration keys."""
+    return f"""# ==============================================================================
+# Application & Server Configuration (ShetabConfig, prefix: SHETAB_)
+# ==============================================================================
+
+# Application display name reported in OpenAPI metadata and runtime info.
+# Default in ShetabConfig: "ShetabPy"
+SHETAB_APP_NAME={app_name}
+
+# Deployment environment: development | testing | staging | production.
+# In "production", internal exception details are never exposed even if debug=true.
+SHETAB_ENVIRONMENT=development
+
+# Enable debug mode (true | false).
+# Exposes internal error details in HTTP responses only when environment != production.
+SHETAB_DEBUG=false
+
+# Bind host address for `shetabpy dev` and `shetabpy start`.
+# Use 0.0.0.0 when running inside containers or production servers.
+SHETAB_HOST=127.0.0.1
+
+# TCP port to listen on (integer between 1 and 65535).
+SHETAB_PORT=8000
+
+# Number of Uvicorn worker processes for `shetabpy start` (integer >= 1).
+# Ignored by `shetabpy dev`, which always runs a single reloadable worker.
+SHETAB_WORKERS=1
+
+# Minimum log severity: DEBUG | INFO | WARNING | ERROR | CRITICAL.
+SHETAB_LOG_LEVEL=INFO
+
+# Log output format: text (human-readable) | json (structured single-line JSON).
+SHETAB_LOG_FORMAT=text
+
+# Maximum allowed HTTP request body size in bytes (integer >= 1).
+# Default is 1048576 (1 MiB); requests exceeding this return HTTP 413.
+SHETAB_MAX_REQUEST_BODY_BYTES=1048576
+
+# ==============================================================================
+# AOT Runtime Entrypoint (shetabpy.deployment.adapters)
+# ==============================================================================
+
+# Project-relative path to the compiled AOT artifact loaded by
+# `load_compiled_app_from_env` for multi-worker `shetabpy start`,
+# auto-reload `shetabpy dev`, and container entrypoints.
+SHETAB_COMPILED_APP=.shetab/compiled_app.py
+
+# ==============================================================================
+# Database Configuration (DatabaseConfig, prefix: SHETAB_DB_, optional [db] extra)
+# ==============================================================================
+
+# Async SQLAlchemy database connection URL.
+# Examples:
+#   sqlite+aiosqlite:///./app.db
+#   postgresql+asyncpg://user:password@localhost:5432/dbname
+SHETAB_DB_URL=sqlite+aiosqlite:///:memory:
+
+# Log all generated SQL statements via SQLAlchemy engine echo (true | false).
+SHETAB_DB_ECHO=false
+
+# Persistent connection pool size (integer >= 1).
+# Ignored for SQLite URLs or when SHETAB_DB_USE_NULL_POOL=true.
+SHETAB_DB_POOL_SIZE=5
+
+# Maximum temporary overflow connections beyond SHETAB_DB_POOL_SIZE (integer >= 0).
+SHETAB_DB_MAX_OVERFLOW=10
+
+# Seconds to wait for a pooled connection before raising a timeout error (float > 0).
+SHETAB_DB_POOL_TIMEOUT=30.0
+
+# Seconds before recycling a pooled connection (integer >= -1; -1 disables recycling).
+SHETAB_DB_POOL_RECYCLE=1800
+
+# Test pooled connections for liveness before checkout (true | false).
+SHETAB_DB_POOL_PRE_PING=true
+
+# Disable connection pooling and use SQLAlchemy NullPool (true | false).
+# Recommended true for serverless/ephemeral workloads.
+SHETAB_DB_USE_NULL_POOL=false
+
+# Automatically commit open transactions when a request-scoped AsyncSession exits
+# without error (true | false). Default false; explicit `transaction()` is recommended.
+SHETAB_DB_AUTO_COMMIT=false
+"""
+
+
 def _cmd_new(args: argparse.Namespace) -> int:
     raw_name: str = str(getattr(args, "name", "")).strip()
     if not raw_name or "/" in raw_name or "\\" in raw_name or Path(raw_name).is_absolute():
@@ -352,6 +439,10 @@ def _cmd_new(args: argparse.Namespace) -> int:
         ".venv/\n__pycache__/\n*.py[cod]\n.shetab/\n.env\n",
         encoding="utf-8",
     )
+    (project_dir / ".env.example").write_text(
+        _render_env_example(raw_name),
+        encoding="utf-8",
+    )
     (project_dir / "pyproject.toml").write_text(
         f"""[build-system]
 requires = ["hatchling"]
@@ -376,6 +467,11 @@ output_dir = ".shetab"
         f"""# {raw_name}
 
 Generated with `shetabpy new {raw_name}`.
+
+## Configuration
+
+Copy `.env.example` to `.env` to configure `SHETAB_*` application/server settings
+and optional `SHETAB_DB_*` database settings.
 
 ## Quickstart
 
