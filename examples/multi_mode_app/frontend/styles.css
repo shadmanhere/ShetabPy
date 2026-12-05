@@ -1,0 +1,14 @@
+.dashboard-shell {
+  font-family: system-ui, -apple-system, sans-serif;
+  max-width: 52rem;
+  margin: 2rem auto;
+  padding: 1.25rem;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+}
+
+.dashboard-nav {
+  display: flex;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}

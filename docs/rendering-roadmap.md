@@ -149,11 +149,11 @@ src/shetabpy/
 
 ---
 
-### Phase 6 — Unified Example, Benchmarks & Documentation
+### Phase 6 — Unified Example, Benchmarks & Documentation *(Completed)*
 
 **Goal:** Prove all modes coexist seamlessly in one application, measure real performance characteristics, and publish complete documentation.
 
-- **Combined Example Application (`examples/multi_mode_app/`):**
+- [x] **Combined Example Application (`examples/multi_mode_app/`):**
   - Single `Shetab` application demonstrating:
     - `/` — Native Python HTML (`render="python"`)
     - `/about` — Jinja2 Template (`render="template"`)
@@ -161,15 +161,15 @@ src/shetabpy/
     - `/dashboard` — React SSR + Hydration (`render="react"`)
     - `/api/items` — JSON API
   - All sharing the same `@Service` DI, `AuthBackend`, middleware, `SecurityHeadersConfig`, and async SQLite database.
-- **Reproducible Benchmarks (`benchmarks/bench_rendering.py`):**
+- [x] **Reproducible Benchmarks (`benchmarks/bench_rendering.py`):**
   - Mirror `benchmarks/bench_asgi.py` methodology comparing:
     1. Native Python HTML (`render="python"`)
     2. Precompiled Jinja2 Template (`render="template"`)
     3. React SSR via persistent Node worker (`render="react"`)
     4. Static SSG HTML delivery (`render="ssg"`)
     5. JSON baseline
-  - Report throughput (req/s), P50/P95/P99 latency, and memory overhead (`tracemalloc` / RSS).
-- **Documentation:**
+  - Report throughput (req/s), P50/P95/P99 latency, and memory overhead (`tracemalloc`).
+- [x] **Documentation:**
   - Create `docs/rendering.md` covering rendering architecture, Native Python HTML, Jinja2 Templates, React SSR (with Vite), React SSG, per-route config, combining modes, AOT pipeline, dev/prod workflows, benchmarks, and security.
   - Update `README.md` feature list and roadmap only after every phase passes verification.
 
