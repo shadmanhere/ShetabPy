@@ -714,15 +714,21 @@ async def test_spooled_temp_file_deleted_on_handler_exception(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    rolled_files: list[tempfile.SpooledTemporaryFile[bytes]] = []
     created_temp_names: list[Path] = []
     orig_spooled = tempfile.SpooledTemporaryFile
 
-    def _tracking_spooled(*args: object, **kwargs: object):
-        spooled = orig_spooled(max_size=8, mode="w+b")  # force disk rollover for >8 bytes
+    def _tracking_spooled(*args: object, **kwargs: object) -> tempfile.SpooledTemporaryFile[bytes]:
+        spooled = orig_spooled(
+            max_size=8,
+            mode="w+b",
+            dir=str(tmp_path),
+        )  # force disk rollover for >8 bytes
         orig_rollover = spooled.rollover
 
         def _tracked_rollover() -> None:
             orig_rollover()
+            rolled_files.append(spooled)
             name = getattr(spooled, "name", None)
             if isinstance(name, str):
                 created_temp_names.append(Path(name))
@@ -754,9 +760,11 @@ async def test_spooled_temp_file_deleted_on_handler_exception(
             )
             assert resp.status_code == 500
 
-    assert len(created_temp_names) == 1
-    assert not created_temp_names[0].exists()
-    del tmp_path
+    assert len(rolled_files) == 1
+    assert rolled_files[0].closed is True
+    assert list(tmp_path.iterdir()) == []  # noqa: ASYNC240
+    for temp_path in created_temp_names:
+        assert not temp_path.exists()
 
 
 def test_compile_time_validation_rejects_invalid_upload_routes() -> None:
