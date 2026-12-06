@@ -6,7 +6,7 @@ import inspect
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import UnionType
-from typing import Annotated, Union, cast, get_args, get_origin, get_type_hints
+from typing import Annotated, Literal, Union, cast, get_args, get_origin, get_type_hints
 from uuid import UUID
 
 from pydantic import BaseModel, TypeAdapter
@@ -23,6 +23,8 @@ from shetabpy.core.metadata import (
     get_csrf_metadata,
     get_rate_limit_metadata,
     get_server_cache_metadata,
+    get_transactional_metadata,
+    is_async_session_token,
     is_csrf_exempt_target,
 )
 from shetabpy.di.scopes import extract_inject_type
@@ -825,6 +827,33 @@ def build_route_definition(
                 f"Invalid @Cache key on route {metadata.method} {normalized_path!r}."
             )
 
+    tx_meta = get_transactional_metadata(handler)
+    is_transactional = tx_meta is not None
+    tx_session_param: str | None = None
+    tx_session_source: Literal["handler", "controller"] | None = None
+    if is_transactional:
+        if not is_async:
+            raise RouteValidationError(
+                f"@Transactional on route {metadata.method} {normalized_path!r} "
+                f"({handler.__qualname__}) requires an async def handler."
+            )
+        for d_spec in di_specs:
+            if is_async_session_token(d_spec.annotation):
+                tx_session_param = d_spec.name
+                tx_session_source = "handler"
+                break
+        if tx_session_param is None:
+            for c_spec in controller_di_params:
+                if is_async_session_token(c_spec.annotation):
+                    tx_session_param = c_spec.name
+                    tx_session_source = "controller"
+                    break
+        if tx_session_param is None:
+            raise RouteValidationError(
+                f"@Transactional route {metadata.method} {normalized_path!r} "
+                f"({handler.__qualname__}) requires an Inject[AsyncSession] dependency."
+            )
+
     return RouteDefinition(
         method=metadata.method,
         path=metadata.path,
@@ -870,6 +899,9 @@ def build_route_definition(
         server_cache=server_cache_meta,
         rate_limits=resolved_rate_limits,
         csrf_required=resolved_csrf,
+        transactional=is_transactional,
+        transactional_session_param=tx_session_param,
+        transactional_session_source=tx_session_source,
     )
 
 

@@ -3,14 +3,121 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable
-from typing import Literal
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Literal, Protocol, cast, overload
 
 from shetabpy.core.asgi import LifespanScope, Receive, Send
-from shetabpy.exceptions import LifecycleError
+from shetabpy.core.metadata import (
+    LIFECYCLE_META_ATTR,
+    LifecycleHookMetadata,
+    get_lifecycle_hook_metadata,
+)
+from shetabpy.exceptions import ConfigurationError, LifecycleError
 
 LifecycleHook = Callable[[], Awaitable[None] | None]
 LifecycleState = Literal["created", "starting", "running", "stopping", "stopped", "failed"]
+
+
+class LifecycleDecorator(Protocol):
+    """Protocol preserving the decorated lifecycle hook function's static type."""
+
+    def __call__[TFunc: Callable[..., object]](self, func: TFunc) -> TFunc: ...
+
+
+def _make_lifecycle_decorator(
+    phase: Literal["startup", "shutdown"],
+    order: int,
+) -> LifecycleDecorator:
+    raw_order = cast("object", order)
+    if isinstance(raw_order, bool) or not isinstance(raw_order, int):
+        label = "@OnBoot" if phase == "startup" else "@OnShutdown"
+        raise ConfigurationError(f"{label} order must be an int, got {order!r}.")
+    meta = LifecycleHookMetadata(phase=phase, order=order)
+
+    def decorator[TFunc: Callable[..., object]](func: TFunc) -> TFunc:
+        existing = get_lifecycle_hook_metadata(func)
+        setattr(func, LIFECYCLE_META_ATTR, (*existing, meta))
+        return func
+
+    return decorator
+
+
+@overload
+def OnBoot[TFunc: Callable[..., object]](func: TFunc, /) -> TFunc: ...
+
+
+@overload
+def OnBoot(func: None = None, /, *, order: int = 0) -> LifecycleDecorator: ...
+
+
+def OnBoot(
+    func: Callable[..., object] | None = None,
+    /,
+    *,
+    order: int = 0,
+) -> Callable[..., object] | LifecycleDecorator:
+    """Mark a zero-arg sync or async function for automatic application startup registration."""
+    decorator = _make_lifecycle_decorator("startup", order)
+    if func is not None:
+        return decorator(func)
+    return decorator
+
+
+@overload
+def OnShutdown[TFunc: Callable[..., object]](func: TFunc, /) -> TFunc: ...
+
+
+@overload
+def OnShutdown(func: None = None, /, *, order: int = 0) -> LifecycleDecorator: ...
+
+
+def OnShutdown(
+    func: Callable[..., object] | None = None,
+    /,
+    *,
+    order: int = 0,
+) -> Callable[..., object] | LifecycleDecorator:
+    """Mark a zero-arg sync or async function for automatic application shutdown registration."""
+    decorator = _make_lifecycle_decorator("shutdown", order)
+    if func is not None:
+        return decorator(func)
+    return decorator
+
+
+def validate_lifecycle_hook_signature(hook: Callable[..., object]) -> None:
+    """Validate that an @OnBoot/@OnShutdown hook can be invoked with zero arguments."""
+    if not callable(hook):
+        raise ConfigurationError(f"Lifecycle hook {hook!r} is not callable.")
+    sig = inspect.signature(hook)
+    for param in sig.parameters.values():
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        if param.default is inspect.Parameter.empty:
+            raise ConfigurationError(
+                f"Lifecycle hook {hook.__qualname__!r} must accept zero required arguments "
+                f"(found required parameter {param.name!r})."
+            )
+
+
+def sort_lifecycle_hooks(
+    hooks: Sequence[Callable[..., object]],
+    *,
+    phase: Literal["startup", "shutdown"],
+) -> tuple[LifecycleHook, ...]:
+    """Deduplicate and sort @OnBoot/@OnShutdown hooks by (order, module, qualname)."""
+    by_id: dict[int, tuple[int, str, str, LifecycleHook]] = {}
+    for hook in hooks:
+        hook_id = id(hook)
+        metas = [m for m in get_lifecycle_hook_metadata(hook) if m.phase == phase]
+        order = min((m.order for m in metas), default=0)
+        mod = getattr(hook, "__module__", "")
+        qual = getattr(hook, "__qualname__", getattr(hook, "__name__", ""))
+        typed_hook = cast("LifecycleHook", hook)
+        existing = by_id.get(hook_id)
+        if existing is None or order < existing[0]:
+            by_id[hook_id] = (order, str(mod), str(qual), typed_hook)
+    ordered = sorted(by_id.values(), key=lambda item: (item[0], item[1], item[2]))
+    return tuple(item[3] for item in ordered)
 
 
 async def _invoke_hook(hook: LifecycleHook) -> None:

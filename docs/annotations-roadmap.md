@@ -211,18 +211,18 @@ src/shetabpy/
 
 ---
 
-### Phase 6 — Optional `@Transactional` (`[db]`), `@OnBoot`/`@OnShutdown`, Examples & Documentation
+### Phase 6 — Optional `@Transactional` (`[db]`), `@OnBoot`/`@OnShutdown`, Examples & Documentation *(Completed)*
 
 **Goal:** Deliver ergonomic DB transaction and lifecycle decorators while preserving strict optional-extra boundaries and publishing full documentation.
 
-- [ ] **Optional `@Transactional` (`src/shetabpy/database/transactions.py`, `src/shetabpy/core/compiler.py`):**
+- [x] **Optional `@Transactional` (`src/shetabpy/database/transactions.py`, `src/shetabpy/core/compiler.py`):**
   - Implement `@Transactional` inside `shetabpy.database` (`[db]` extra) wrapping route handlers or `@Service` async methods in `async with transaction(session):`.
   - Validate at compile time that any `@Transactional` route/method has an `Inject[AsyncSession]` dependency (raising `RouteValidationError` / `DIError` otherwise).
   - Verify `import shetabpy` never imports `sqlalchemy` when `[db]` is unused.
-- [ ] **Lifecycle Decorators (`src/shetabpy/core/lifecycle.py`, `src/shetabpy/core/discovery.py`, `src/shetabpy/core/compiler.py`, `src/shetabpy/application.py`):**
+- [x] **Lifecycle Decorators (`src/shetabpy/core/lifecycle.py`, `src/shetabpy/core/discovery.py`, `src/shetabpy/core/compiler.py`, `src/shetabpy/application.py`):**
   - Implement metadata-only `@OnBoot` and `@OnShutdown` decorators (with optional `order: int = 0`).
   - Extend AST-filtered discovery and AOT `.shetab/compiled_app.py` codegen so auto-discovered startup/shutdown hooks register deterministically on `LifecycleManager` without module-level `app` imports.
-- [ ] **Examples, Documentation & Agent Skills:**
+- [x] **Examples, Documentation & Agent Skills:**
   - Add `examples/annotations_app.py` (or update existing examples) demonstrating versioning, `@Authorize`/`@Public`, `@Middleware`, `@Cache` (showing zero-code env switching between `filesystem` and `redis`), `@CacheControl`, `@RateLimit`, `@Csrf`, `UploadedFile` + `StorageBackend` (`SHETAB_STORAGE_*` switching between `filesystem`, AWS S3, and Cloudflare R2), and `@Transactional`.
   - Create `docs/annotations.md` documenting all annotations, precedence rules, env-driven cache (`SHETAB_CACHE_*`) and storage (`SHETAB_STORAGE_*`) scaling, skipped/deferred design rationale, and AOT behavior.
   - Update `README.md` and `src/shetabpy/cli/skills.py` only after every phase passes verification.

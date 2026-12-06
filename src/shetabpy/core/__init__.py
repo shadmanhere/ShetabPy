@@ -48,7 +48,13 @@ from shetabpy.core.discovery import (
     load_pyproject_scan_config,
     module_file_uses_shetab_decorators,
 )
-from shetabpy.core.lifecycle import LifecycleHook, LifecycleManager, LifecycleState
+from shetabpy.core.lifecycle import (
+    LifecycleHook,
+    LifecycleManager,
+    LifecycleState,
+    OnBoot,
+    OnShutdown,
+)
 from shetabpy.core.metadata import (
     HTML_RENDER_MODES,
     VALID_RENDER_MODES,
@@ -58,6 +64,7 @@ from shetabpy.core.metadata import (
     CsrfExemptMetadata,
     CsrfMetadata,
     HTTPMethod,
+    LifecycleHookMetadata,
     MiddlewareMetadata,
     ParamSpec,
     PublicMetadata,
@@ -68,6 +75,7 @@ from shetabpy.core.metadata import (
     RouteDefinition,
     RouteMetadata,
     ServerCacheMetadata,
+    TransactionalMetadata,
     VersionMetadata,
 )
 
@@ -91,10 +99,13 @@ __all__ = [
     "HTTPMethod",
     "HTTPScope",
     "LifecycleHook",
+    "LifecycleHookMetadata",
     "LifecycleManager",
     "LifecycleState",
     "LifespanScope",
     "MiddlewareMetadata",
+    "OnBoot",
+    "OnShutdown",
     "ParamSpec",
     "PublicMetadata",
     "RateLimitMetadata",
@@ -108,6 +119,7 @@ __all__ = [
     "Scope",
     "Send",
     "ServerCacheMetadata",
+    "TransactionalMetadata",
     "VersionMetadata",
     "build_application_components",
     "build_compiled_artifacts",

@@ -27,6 +27,8 @@ SERVER_CACHE_META_ATTR = "__shetab_server_cache_meta__"
 RATE_LIMIT_META_ATTR = "__shetab_rate_limit_meta__"
 CSRF_META_ATTR = "__shetab_csrf_meta__"
 CSRF_EXEMPT_META_ATTR = "__shetab_csrf_exempt_meta__"
+LIFECYCLE_META_ATTR = "__shetab_lifecycle_meta__"
+TX_META_ATTR = "__shetab_tx_meta__"
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +129,47 @@ def get_csrf_metadata(obj: object) -> CsrfMetadata | None:
 def is_csrf_exempt_target(obj: object) -> bool:
     """Return True if *obj* was decorated with @CsrfExempt."""
     return isinstance(getattr(obj, CSRF_EXEMPT_META_ATTR, None), CsrfExemptMetadata)
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleHookMetadata:
+    """Immutable lifecycle hook metadata attached by @OnBoot or @OnShutdown."""
+
+    phase: Literal["startup", "shutdown"]
+    order: int = 0
+
+
+def get_lifecycle_hook_metadata(obj: object) -> tuple[LifecycleHookMetadata, ...]:
+    """Return tuple of attached LifecycleHookMetadata entries from *obj*."""
+    raw = getattr(obj, LIFECYCLE_META_ATTR, None)
+    if isinstance(raw, tuple):
+        return tuple(
+            item
+            for item in cast("tuple[object, ...]", raw)
+            if isinstance(item, LifecycleHookMetadata)
+        )
+    return ()
+
+
+@dataclass(frozen=True, slots=True)
+class TransactionalMetadata:
+    """Immutable marker attached by @Transactional onto a route handler or @Service method."""
+
+
+def get_transactional_metadata(obj: object) -> TransactionalMetadata | None:
+    """Return attached TransactionalMetadata from *obj*, or None."""
+    raw = getattr(obj, TX_META_ATTR, None)
+    return raw if isinstance(raw, TransactionalMetadata) else None
+
+
+def is_async_session_token(token: object) -> bool:
+    """Return True if *token* is SQLAlchemy's AsyncSession type without importing sqlalchemy."""
+    if not isinstance(token, type):
+        return False
+    return any(
+        base.__name__ == "AsyncSession" and base.__module__.startswith("sqlalchemy.")
+        for base in token.__mro__
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,3 +278,6 @@ class RouteDefinition:
     server_cache: ServerCacheMetadata | None = None
     rate_limits: tuple[RateLimitMetadata, ...] = ()
     csrf_required: bool | None = None
+    transactional: bool = False
+    transactional_session_param: str | None = None
+    transactional_session_source: Literal["handler", "controller"] | None = None

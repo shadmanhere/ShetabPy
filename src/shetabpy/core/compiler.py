@@ -35,6 +35,7 @@ from shetabpy.core.discovery import (
     load_pyproject_react_config,
     load_pyproject_templates_config,
 )
+from shetabpy.core.lifecycle import LifecycleHook, sort_lifecycle_hooks
 from shetabpy.core.metadata import (
     HTML_RENDER_MODES,
     AuthMetadata,
@@ -45,6 +46,7 @@ from shetabpy.core.metadata import (
     ServerCacheMetadata,
     get_rate_limit_metadata,
     get_server_cache_metadata,
+    get_transactional_metadata,
 )
 from shetabpy.di.container import UNSET, DIContainer
 from shetabpy.di.providers import token_label
@@ -103,6 +105,8 @@ from shetabpy.typescript.generator import render_typescript_definitions
 from shetabpy.typescript.schemas import render_openapi_json
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from shetabpy.cache import CacheBackend, CacheConfig
     from shetabpy.http.csrf import CSRFConfig
     from shetabpy.http.rate_limit import RateLimitBackend, RateLimitConfig
@@ -579,6 +583,8 @@ class ApplicationBundle:
     registry: RouteRegistry
     di_graph: DependencyGraph
     app_settings: AppBuildSettings | None = None
+    startup_hooks: tuple[LifecycleHook, ...] = ()
+    shutdown_hooks: tuple[LifecycleHook, ...] = ()
 
 
 def build_application_bundle(
@@ -642,7 +648,13 @@ def build_application_bundle(
         storage_backend=storage_backend,
         discovered=discovered,
     )
-    return ApplicationBundle(registry=registry, di_graph=di_graph, app_settings=app_settings)
+    return ApplicationBundle(
+        registry=registry,
+        di_graph=di_graph,
+        app_settings=app_settings,
+        startup_hooks=discovered.startup_hooks if discovered is not None else (),
+        shutdown_hooks=discovered.shutdown_hooks if discovered is not None else (),
+    )
 
 
 def build_application_components(
@@ -1252,10 +1264,14 @@ def _build_specialized_route_handler(
             return
 
         assert container is not None
+        tx_fn = None
+        if route_def.transactional:
+            from shetabpy.database.transactions import transaction as tx_fn
+
         if all_app_scoped_di and not container.has_overrides:
             target_callable = raw_callable
+            ctrl_kwargs_fast: dict[str, object] = {}
             if has_ctrl_di and controller_cls is not None:
-                ctrl_kwargs_fast: dict[str, object] = {}
                 for c_spec in ctrl_di_params_spec:
                     dep_val = container.get_singleton(c_spec.annotation)
                     if dep_val is UNSET:
@@ -1270,7 +1286,15 @@ def _build_specialized_route_handler(
                     dep_val = await container.resolve(d_spec.annotation)
                 kwargs[d_spec.name] = dep_val
 
-            if is_async:
+            if tx_fn is not None and route_def.transactional_session_param is not None:
+                raw_sess = (
+                    ctrl_kwargs_fast[route_def.transactional_session_param]
+                    if route_def.transactional_session_source == "controller"
+                    else kwargs[route_def.transactional_session_param]
+                )
+                async with tx_fn(cast("AsyncSession", raw_sess)):
+                    result = await cast("Awaitable[object]", target_callable(**kwargs))
+            elif is_async:
                 result = await cast("Awaitable[object]", target_callable(**kwargs))
             else:
                 result = await asyncio.to_thread(target_callable, **kwargs)
@@ -1287,8 +1311,8 @@ def _build_specialized_route_handler(
         encoded_fallback: bytes | None = None
         async with container.create_request_scope() as req_scope:
             target_callable = raw_callable
+            ctrl_kwargs: dict[str, object] = {}
             if has_ctrl_di and controller_cls is not None:
-                ctrl_kwargs: dict[str, object] = {}
                 for c_spec in ctrl_di_params_spec:
                     ctrl_kwargs[c_spec.name] = await req_scope.resolve_token(c_spec.annotation)
                 ctrl_instance = controller_cls(**ctrl_kwargs)
@@ -1297,7 +1321,15 @@ def _build_specialized_route_handler(
             for d_spec in di_params_spec:
                 kwargs[d_spec.name] = await req_scope.resolve_token(d_spec.annotation)
 
-            if is_async:
+            if tx_fn is not None and route_def.transactional_session_param is not None:
+                raw_sess = (
+                    ctrl_kwargs[route_def.transactional_session_param]
+                    if route_def.transactional_session_source == "controller"
+                    else kwargs[route_def.transactional_session_param]
+                )
+                async with tx_fn(cast("AsyncSession", raw_sess)):
+                    result = await cast("Awaitable[object]", target_callable(**kwargs))
+            elif is_async:
                 result = await cast("Awaitable[object]", target_callable(**kwargs))
             else:
                 result = await asyncio.to_thread(target_callable, **kwargs)
@@ -1531,7 +1563,7 @@ class BuildArtifactResult:
 
 def _can_inline_route_di(route_def: RouteDefinition, di_graph: DependencyGraph | None) -> bool:
     """Return True if all transitive DI dependencies for *route_def* can be AOT-inlined."""
-    if di_graph is None:
+    if di_graph is None or route_def.transactional:
         return False
 
     visiting: set[object] = set()
@@ -1551,6 +1583,17 @@ def _can_inline_route_di(route_def: RouteDefinition, di_graph: DependencyGraph |
         if spec.kind not in ("class", "sync_factory", "async_factory"):
             return False
         if "<locals>" in spec.target_qualname or "." in spec.target_qualname:
+            return False
+        if (
+            spec.kind == "class"
+            and isinstance(spec.target, type)
+            and any(
+                get_server_cache_metadata(v) is not None
+                or get_transactional_metadata(v) is not None
+                for v in spec.target.__dict__.values()
+                if callable(v)
+            )
+        ):
             return False
         visiting.add(token)
         for dep in spec.dependencies:
@@ -1669,6 +1712,8 @@ def render_compiled_app_source(
     images_config: ImageConfig | None = None,
     image_manifest_path: str | None = None,
     ssg_pages: Sequence[SSGPageRecord] = (),
+    startup_hooks: Sequence[LifecycleHook] = (),
+    shutdown_hooks: Sequence[LifecycleHook] = (),
 ) -> str:
     """Generate deterministic Python source code for pre-wired AOT request dispatch."""
     routes = registry.freeze()
@@ -1711,6 +1756,7 @@ def render_compiled_app_source(
     has_rate_limited_routes = any(bool(r.rate_limits) for r in active_runtime_routes)
     has_default_headers = any(bool(r.response_headers) for r in active_runtime_routes)
     has_multipart_routes = any(bool(r.file_params) for r in active_runtime_routes)
+    has_transactional_routes = any(r.transactional for r in active_runtime_routes)
     uses_matcher_builder = has_di or has_cached_routes or has_rate_limited_routes
 
     has_app_csrf = app_settings is not None and app_settings.csrf is not None
@@ -2083,6 +2129,8 @@ def render_compiled_app_source(
         lines.append(f"from shetabpy.http.security import {', '.join(sec_imports)}")
     if has_di:
         lines.append("from shetabpy.di import UNSET, DIContainer, DependencyGraph")
+    if has_transactional_routes:
+        lines.append("from shetabpy.database.transactions import transaction")
     lines.extend(
         [
             "from shetabpy.exceptions import FieldError, HTTPException, validation_http_exception",
@@ -2550,6 +2598,7 @@ def render_compiled_app_source(
             )
             inner = f"{fallback_prefix}    "
             fallback_call_args = list(call_args)
+            tx_session_var: str | None = None
             if has_ctrl_di:
                 ctrl_args: list[str] = []
                 for c_idx, c_spec in enumerate(route_def.controller_di_params):
@@ -2559,6 +2608,12 @@ def render_compiled_app_source(
                         f"{inner}{c_var} = cast({tok_expr}, await _req.resolve_token({tok_expr}))"
                     )
                     ctrl_args.append(f"{c_spec.name}={c_var}")
+                    if (
+                        route_def.transactional
+                        and route_def.transactional_session_source == "controller"
+                        and c_spec.name == route_def.transactional_session_param
+                    ):
+                        tx_session_var = c_var
                 handler_lines.append(f"{inner}_ctrl_inst = {handler_alias}({', '.join(ctrl_args)})")
 
             for d_idx, d_spec in enumerate(route_def.di_params):
@@ -2568,9 +2623,21 @@ def render_compiled_app_source(
                     f"{inner}{d_var} = cast({tok_expr}, await _req.resolve_token({tok_expr}))"
                 )
                 fallback_call_args.append(f"{d_spec.name}={d_var}")
+                if (
+                    route_def.transactional
+                    and route_def.transactional_session_source == "handler"
+                    and d_spec.name == route_def.transactional_session_param
+                ):
+                    tx_session_var = d_var
 
             joined_args = ", ".join(fallback_call_args)
-            if route_def.is_async:
+            if route_def.transactional and tx_session_var is not None:
+                handler_lines.append(f"{inner}async with transaction({tx_session_var}):")
+                handler_lines.append(
+                    f"{inner}    _result = await cast("
+                    f"'Awaitable[object]', {call_target}({joined_args}))"
+                )
+            elif route_def.is_async:
                 handler_lines.append(
                     f"{inner}_result = await cast("
                     f"'Awaitable[object]', {call_target}({joined_args}))"
@@ -3188,6 +3255,13 @@ def render_compiled_app_source(
             "_DYNAMIC_SSG_ENGINE = DynamicSSGEngine(render_registry=_SSG_RENDER_REGISTRY)"
         )
 
+    sorted_startup_hooks = sort_lifecycle_hooks(startup_hooks, phase="startup")
+    sorted_shutdown_hooks = sort_lifecycle_hooks(shutdown_hooks, phase="shutdown")
+    startup_hook_syms = [imports.add(h.__module__, h.__qualname__) for h in sorted_startup_hooks]
+    shutdown_hook_syms = [
+        imports.add(h.__module__, h.__qualname__) for h in reversed(sorted_shutdown_hooks)
+    ]
+
     lines.extend(imports.render_imports())
     lines.append("")
     if app_option_lines:
@@ -3327,6 +3401,8 @@ def render_compiled_app_source(
                     if resolved_react is not None and has_runtime_react
                     else []
                 ),
+                *[f"    compiled_app.on_startup({sym})" for sym in startup_hook_syms],
+                *[f"    compiled_app.on_shutdown({sym})" for sym in shutdown_hook_syms],
                 "    return compiled_app",
                 "",
                 "",
@@ -3493,6 +3569,8 @@ def render_compiled_app_source(
                     if resolved_react is not None and has_runtime_react
                     else []
                 ),
+                *[f"    compiled_app.on_startup({sym})" for sym in startup_hook_syms],
+                *[f"    compiled_app.on_shutdown({sym})" for sym in shutdown_hook_syms],
                 "    return compiled_app",
                 "",
                 "",
@@ -3555,6 +3633,8 @@ def render_manifest_json(
     file_routes: Sequence[dict[str, object]] = (),
     images: ImageManifest | None = None,
     ssg_pages: Sequence[SSGPageRecord] = (),
+    startup_hooks: Sequence[LifecycleHook] = (),
+    shutdown_hooks: Sequence[LifecycleHook] = (),
 ) -> str:
     """Render deterministic static route and DI manifest JSON using relative paths only."""
     routes = registry.freeze()
@@ -3631,6 +3711,7 @@ def render_manifest_json(
                     for rl in route_def.rate_limits
                 ],
                 "csrf": route_def.csrf_required,
+                "transactional": route_def.transactional,
                 "source_file": route_def.source_file,
             }
             for route_def in routes
@@ -3656,6 +3737,12 @@ def render_manifest_json(
             }
             for rec in ssg_pages
         ]
+    sorted_startup = sort_lifecycle_hooks(startup_hooks, phase="startup")
+    sorted_shutdown = sort_lifecycle_hooks(shutdown_hooks, phase="shutdown")
+    if sorted_startup:
+        payload["startup_hooks"] = [f"{h.__module__}:{h.__qualname__}" for h in sorted_startup]
+    if sorted_shutdown:
+        payload["shutdown_hooks"] = [f"{h.__module__}:{h.__qualname__}" for h in sorted_shutdown]
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -3673,6 +3760,8 @@ def build_compiled_artifacts(
     frontend_bundler: FrontendBundler | None = None,
     images_config: ImageConfig | None = None,
     build_ssg: bool = True,
+    startup_hooks: Sequence[LifecycleHook] = (),
+    shutdown_hooks: Sequence[LifecycleHook] = (),
 ) -> BuildArtifactResult:
     """Write compiled_app.py, manifest.json, types.ts, and openapi.json into *output_dir*."""
     routes = registry.freeze()
@@ -3832,6 +3921,8 @@ def build_compiled_artifacts(
         images_config=resolved_images,
         image_manifest_path=image_manifest_path_str,
         ssg_pages=ssg_records,
+        startup_hooks=startup_hooks,
+        shutdown_hooks=shutdown_hooks,
     )
     manifest_source = render_manifest_json(
         registry,
@@ -3841,6 +3932,8 @@ def build_compiled_artifacts(
         file_routes=file_routes_payload,
         images=image_manifest,
         ssg_pages=ssg_records,
+        startup_hooks=startup_hooks,
+        shutdown_hooks=shutdown_hooks,
     )
     types_source = render_typescript_definitions(registry)
     effective_require_auth = (

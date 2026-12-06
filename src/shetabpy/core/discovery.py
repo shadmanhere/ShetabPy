@@ -14,8 +14,14 @@ from pathlib import Path
 from types import ModuleType
 from typing import cast
 
+from shetabpy.core.lifecycle import (
+    LifecycleHook,
+    sort_lifecycle_hooks,
+    validate_lifecycle_hook_signature,
+)
+from shetabpy.core.metadata import get_lifecycle_hook_metadata
 from shetabpy.di.providers import get_provider_metadata, get_service_metadata
-from shetabpy.exceptions import CompilationError
+from shetabpy.exceptions import CompilationError, ConfigurationError
 from shetabpy.http.csrf import CSRFConfig
 from shetabpy.http.security import CORSConfig, SecurityHeadersConfig
 from shetabpy.rendering.images.types import (
@@ -54,8 +60,11 @@ _SHETAB_DECORATOR_NAMES: frozenset[str] = frozenset(
         "RateLimit",
         "Csrf",
         "CsrfExempt",
+        "OnBoot",
+        "OnShutdown",
         "Service",
         "Provider",
+        "Transactional",
     }
 )
 
@@ -100,6 +109,8 @@ class DiscoveryResult:
     services: tuple[type[object], ...] = ()
     providers: tuple[Callable[..., object], ...] = ()
     router_origins: tuple[tuple[int, str, str], ...] = ()
+    startup_hooks: tuple[LifecycleHook, ...] = ()
+    shutdown_hooks: tuple[LifecycleHook, ...] = ()
     app_settings: AppBuildSettings | None = None
     scanned_modules: tuple[str, ...] = ()
     skipped_modules: tuple[str, ...] = ()
@@ -239,6 +250,8 @@ def discover_from_module_object(
     controllers: list[type[object]] = []
     services: list[type[object]] = []
     providers: list[Callable[..., object]] = []
+    startup_hooks: list[Callable[..., object]] = []
+    shutdown_hooks: list[Callable[..., object]] = []
 
     for attr_value in vars(module).values():
         obj_id = id(attr_value)
@@ -252,6 +265,17 @@ def discover_from_module_object(
                 seen.add(obj_id)
                 services.append(attr_value)
         elif callable(attr_value) and getattr(attr_value, "__module__", None) == module.__name__:
+            lifecycle_metas = get_lifecycle_hook_metadata(attr_value)
+            if lifecycle_metas:
+                try:
+                    validate_lifecycle_hook_signature(attr_value)
+                except ConfigurationError as exc:
+                    raise CompilationError(str(exc)) from exc
+                for l_meta in lifecycle_metas:
+                    if l_meta.phase == "startup":
+                        startup_hooks.append(attr_value)
+                    else:
+                        shutdown_hooks.append(attr_value)
             if obj_id in seen:
                 continue
             if obj_id not in router_handler_ids and get_route_metadata(attr_value):
@@ -268,6 +292,8 @@ def discover_from_module_object(
         services=tuple(services),
         providers=tuple(providers),
         router_origins=tuple(router_origins),
+        startup_hooks=sort_lifecycle_hooks(startup_hooks, phase="startup"),
+        shutdown_hooks=sort_lifecycle_hooks(shutdown_hooks, phase="shutdown"),
         app_settings=captured_app_settings,
         scanned_modules=(module.__name__,),
         skipped_modules=(),
@@ -292,6 +318,8 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
     all_services: list[type[object]] = []
     all_providers: list[Callable[..., object]] = []
     all_router_origins: list[tuple[int, str, str]] = []
+    all_startup_hooks: list[LifecycleHook] = []
+    all_shutdown_hooks: list[LifecycleHook] = []
     captured_app_settings: AppBuildSettings | None = None
     scanned: list[str] = []
     skipped: list[str] = []
@@ -338,6 +366,8 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
         all_services.extend(result.services)
         all_providers.extend(result.providers)
         all_router_origins.extend(result.router_origins)
+        all_startup_hooks.extend(result.startup_hooks)
+        all_shutdown_hooks.extend(result.shutdown_hooks)
         if captured_app_settings is None and result.app_settings is not None:
             captured_app_settings = result.app_settings
 
@@ -348,6 +378,8 @@ def discover_from_modules(module_names: Sequence[str]) -> DiscoveryResult:
         services=tuple(all_services),
         providers=tuple(all_providers),
         router_origins=tuple(all_router_origins),
+        startup_hooks=sort_lifecycle_hooks(all_startup_hooks, phase="startup"),
+        shutdown_hooks=sort_lifecycle_hooks(all_shutdown_hooks, phase="shutdown"),
         app_settings=captured_app_settings,
         scanned_modules=tuple(scanned),
         skipped_modules=tuple(dict.fromkeys(skipped)),

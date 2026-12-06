@@ -15,6 +15,7 @@ from collections.abc import (
 from dataclasses import dataclass
 from typing import Literal, Protocol, get_args, get_origin, get_type_hints, overload
 
+from shetabpy.core.metadata import get_transactional_metadata, is_async_session_token
 from shetabpy.di.scopes import Scope, extract_inject_type
 from shetabpy.exceptions import DIError
 
@@ -254,6 +255,24 @@ def inspect_service(cls: type[object], metadata: ServiceMetadata | None = None) 
             skip_self=True,
             owner_label=f"{cls.__qualname__}.__init__",
         )
+
+    tx_methods = [
+        (attr_name, raw_attr)
+        for attr_name, raw_attr in cls.__dict__.items()
+        if callable(raw_attr) and get_transactional_metadata(raw_attr) is not None
+    ]
+    if tx_methods:
+        for attr_name, raw_attr in tx_methods:
+            if not inspect.iscoroutinefunction(raw_attr):
+                raise DIError(
+                    f"@Transactional on service method {cls.__qualname__}.{attr_name} "
+                    "requires an async def method."
+                )
+        if not any(is_async_session_token(dep.token) for dep in deps):
+            raise DIError(
+                f"@Transactional service {cls.__qualname__!r} requires an "
+                "Inject[AsyncSession] constructor dependency."
+            )
 
     return ProviderSpec(
         token=token,

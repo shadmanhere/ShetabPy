@@ -125,6 +125,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
         max_body_bytes=max_body,
         app_settings=bundle.app_settings,
         build_ssg=build_ssg,
+        startup_hooks=bundle.startup_hooks,
+        shutdown_hooks=bundle.shutdown_hooks,
     )
     ssg_suffix = f", {result.ssg_count} static page(s)" if result.ssg_count else ""
     print(
@@ -272,6 +274,8 @@ def _cmd_dev(args: argparse.Namespace) -> int:
         di_graph=bundle.di_graph,
         max_body_bytes=max_body,
         app_settings=bundle.app_settings,
+        startup_hooks=bundle.startup_hooks,
+        shutdown_hooks=bundle.shutdown_hooks,
     )
     os.environ["SHETAB_COMPILED_APP"] = result.compiled_app_path.as_posix()
     if reload_enabled:
