@@ -5,7 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from shetabpy.core.metadata import AuthMetadata, RenderMode, ResponseSpec, RouteMetadata
+from shetabpy.core.metadata import (
+    AuthMetadata,
+    RateLimitMetadata,
+    RenderMode,
+    ResponseSpec,
+    RouteMetadata,
+)
 from shetabpy.exceptions import RouteValidationError
 from shetabpy.http.middleware import Middleware, get_middleware_metadata
 from shetabpy.http.security import merge_auth_metadata
@@ -35,6 +41,8 @@ class RouterEntry:
     middlewares: tuple[Middleware, ...] = ()
     auth: AuthMetadata | None = None
     is_public: bool = False
+    rate_limits: tuple[RateLimitMetadata, ...] = ()
+    csrf: bool | None = None
 
 
 class Router:
@@ -51,6 +59,8 @@ class Router:
         middlewares: Sequence[Middleware] = (),
         auth: AuthMetadata | None = None,
         public: bool = False,
+        csrf: bool | None = None,
+        rate_limits: Sequence[RateLimitMetadata] = (),
     ) -> None:
         if prefix and not prefix.startswith("/"):
             raise RouteValidationError(f"Router prefix must start with '/': {prefix!r}")
@@ -67,6 +77,8 @@ class Router:
         self.middlewares: tuple[Middleware, ...] = tuple(middlewares)
         self.auth: AuthMetadata | None = auth
         self.is_public: bool = public
+        self.csrf: bool | None = csrf
+        self.rate_limits: tuple[RateLimitMetadata, ...] = tuple(rate_limits)
         self._handlers: list[Callable[..., object]] = []
         self._children: list[Router] = []
 
@@ -337,6 +349,8 @@ class Router:
         parent_middlewares: tuple[Middleware, ...] = (),
         parent_auth: AuthMetadata | None = None,
         parent_is_public: bool = False,
+        parent_rate_limits: tuple[RateLimitMetadata, ...] = (),
+        parent_csrf: bool | None = None,
     ) -> tuple[RouterEntry, ...]:
         """Yield all route entries under this router with merged prefixes, tags, and options."""
         combined_prefix = join_paths(parent_prefix, self.prefix or "/")
@@ -360,6 +374,8 @@ class Router:
         else:
             effective_auth = parent_auth
             effective_public = parent_is_public
+        combined_rate_limits = self.rate_limits if self.rate_limits else parent_rate_limits
+        effective_csrf = self.csrf if self.csrf is not None else parent_csrf
 
         entries: list[RouterEntry] = []
         for handler in self._handlers:
@@ -376,6 +392,8 @@ class Router:
                         middlewares=combined_middlewares,
                         auth=effective_auth,
                         is_public=effective_public,
+                        rate_limits=combined_rate_limits,
+                        csrf=effective_csrf,
                     )
                 )
         for child in self._children:
@@ -389,6 +407,8 @@ class Router:
                     parent_middlewares=combined_middlewares,
                     parent_auth=effective_auth,
                     parent_is_public=effective_public,
+                    parent_rate_limits=combined_rate_limits,
+                    parent_csrf=effective_csrf,
                 )
             )
         return tuple(entries)

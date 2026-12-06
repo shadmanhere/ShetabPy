@@ -164,23 +164,23 @@ src/shetabpy/
 
 ---
 
-### Phase 4 — Rate Limiting (`@RateLimit`), Safe `Request.client_ip` & CSRF (`@Csrf` / `@CsrfExempt`)
+### Phase 4 — Rate Limiting (`@RateLimit`), Safe `Request.client_ip` & CSRF (`@Csrf` / `@CsrfExempt`) *(Completed)*
 
 **Goal:** Add production-grade traffic protection and form/SSR CSRF security with instance-isolated backends and safe proxy handling.
 
-- [ ] **Trusted-Proxy Client IP (`src/shetabpy/config.py`, `src/shetabpy/http/request.py`):**
+- [x] **Trusted-Proxy Client IP (`src/shetabpy/config.py`, `src/shetabpy/http/request.py`):**
   - Add `trusted_proxies: tuple[str, ...] = ()` (IPs/CIDRs) to `ShetabConfig`.
   - Implement `Request.client_ip` returning `scope["client"][0]` by default, and parsing `X-Forwarded-For` / `Forwarded` right-to-left only when the immediate peer IP matches `trusted_proxies`.
-- [ ] **Rate Limiting (`src/shetabpy/http/rate_limit.py`, `src/shetabpy/core/compiler.py`, `src/shetabpy/application.py`):**
+- [x] **Rate Limiting (`src/shetabpy/http/rate_limit.py`, `src/shetabpy/core/compiler.py`, `src/shetabpy/application.py`):**
   - Implement `RateLimitConfig(BaseSettings)` (`env_prefix="SHETAB_RATE_LIMIT_"`: `backend="cache"`, `enabled=True`, `key_prefix="shetab:rl:"`, `dir=".shetab/ratelimit"`, `url=None`, `max_entries=50_000`, `fail_open=True`).
   - Define `RateLimitBackend` protocol (async `check_and_increment(...) -> RateLimitDecision`, `startup`, `shutdown`, `ping`) and `create_rate_limit_backend(config, cache_backend=...)` supporting `"cache"` (default, delegating to `CacheBackend` with isolated `key_prefix`), `"memory"` (zero disk I/O bounded LRU), `"filesystem"` (multi-worker VPS disk store), `"redis"` (dedicated `redis.asyncio` URL/DB via `shetabpy[redis]`), `"noop"`, and `"module.path:factory"`, plus `Shetab(rate_limit_backend=...)`.
   - Wire dedicated `RateLimitBackend` lifecycle into `LifecycleManager` (`startup`/`shutdown`) and auto-register it in `DIContainer` for `Inject[RateLimitBackend]`.
   - Implement `@RateLimit(requests: int, window_seconds: int, *, key: Literal["ip", "user"] | Callable[[Request], str] = "ip", scope_name: str | None = None)` usable on controllers and routes.
   - Emit `429 Too Many Requests` (JSON or HTML error page per route render mode) with `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.
-- [ ] **CSRF Protection (`src/shetabpy/http/csrf.py`, `src/shetabpy/application.py`, `src/shetabpy/core/compiler.py`):**
+- [x] **CSRF Protection (`src/shetabpy/http/csrf.py`, `src/shetabpy/application.py`, `src/shetabpy/core/compiler.py`):**
   - Implement `CSRFConfig` (cookie name, header name, form field name, cookie `SameSite`/`Secure`/`HttpOnly` options, exempt methods) on `Shetab`.
   - Add `@Csrf` and `@CsrfExempt` decorators for routes/controllers, enforcing constant-time token comparison on unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) with `403` error handling and `Form` / header integration.
-- [ ] **Tests & `.env.example`:** Document `SHETAB_TRUSTED_PROXIES` and `SHETAB_RATE_LIMIT_*` in `.env.example`; add tests for proxy IP spoofing vs. trusted-proxy resolution, window expiration, per-IP & per-user keys, env-only backend switching (`SHETAB_RATE_LIMIT_BACKEND=cache|memory|filesystem|redis|noop|custom`), `SHETAB_RATE_LIMIT_ENABLED=false` kill-switch, `fail_open=True`, dedicated Redis URL isolation, `Inject[RateLimitBackend]`, `429` headers & HTML/JSON error formatting, CSRF valid/missing/mismatched tokens, `@CsrfExempt`, instance isolation, and AOT parity.
+- [x] **Tests & `.env.example`:** Document `SHETAB_TRUSTED_PROXIES` and `SHETAB_RATE_LIMIT_*` in `.env.example`; add tests for proxy IP spoofing vs. trusted-proxy resolution, window expiration, per-IP & per-user keys, env-only backend switching (`SHETAB_RATE_LIMIT_BACKEND=cache|memory|filesystem|redis|noop|custom`), `SHETAB_RATE_LIMIT_ENABLED=false` kill-switch, `fail_open=True`, dedicated Redis URL isolation, `Inject[RateLimitBackend]`, `429` headers & HTML/JSON error formatting, CSRF valid/missing/mismatched tokens, `@CsrfExempt`, instance isolation, and AOT parity.
 
 ---
 

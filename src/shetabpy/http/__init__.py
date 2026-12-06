@@ -1,5 +1,14 @@
 """Lean raw ASGI 3.0 HTTP request, response, middleware, and security primitives."""
 
+from shetabpy.http.csrf import (
+    Csrf,
+    CSRFConfig,
+    CsrfDecorator,
+    CsrfExempt,
+    csrf_cookie_middleware,
+    generate_csrf_token,
+    get_csrf_token,
+)
 from shetabpy.http.headers import (
     Headers,
     MutableHeaders,
@@ -15,7 +24,18 @@ from shetabpy.http.middleware import (
     get_middleware_metadata,
 )
 from shetabpy.http.params import Cookie, Form, Header, Query
-from shetabpy.http.request import Request
+from shetabpy.http.rate_limit import (
+    CacheRateLimitBackend,
+    NoopRateLimitBackend,
+    RateLimit,
+    RateLimitBackend,
+    RateLimitConfig,
+    RateLimitDecision,
+    RateLimitDecorator,
+    RateLimitKey,
+    create_rate_limit_backend,
+)
+from shetabpy.http.request import Request, resolve_client_ip
 from shetabpy.http.response import (
     HTMLResponse,
     JSONResponse,
@@ -48,7 +68,12 @@ __all__ = [
     "AuthIdentity",
     "Authorize",
     "CORSConfig",
+    "CSRFConfig",
+    "CacheRateLimitBackend",
     "Cookie",
+    "Csrf",
+    "CsrfDecorator",
+    "CsrfExempt",
     "Form",
     "HTMLResponse",
     "Header",
@@ -57,9 +82,16 @@ __all__ = [
     "Middleware",
     "MiddlewareDecorator",
     "MutableHeaders",
+    "NoopRateLimitBackend",
     "PlainTextResponse",
     "Public",
     "Query",
+    "RateLimit",
+    "RateLimitBackend",
+    "RateLimitConfig",
+    "RateLimitDecision",
+    "RateLimitDecorator",
+    "RateLimitKey",
     "RedirectResponse",
     "Request",
     "Response",
@@ -71,12 +103,17 @@ __all__ = [
     "body_size_limit_middleware",
     "build_middleware_chain",
     "cors_middleware",
+    "create_rate_limit_backend",
+    "csrf_cookie_middleware",
     "format_set_cookie",
+    "generate_csrf_token",
     "get_auth_identity",
     "get_auth_metadata",
+    "get_csrf_token",
     "get_middleware_metadata",
     "is_public_target",
     "parse_cookies",
     "require_auth",
+    "resolve_client_ip",
     "security_headers_middleware",
 ]

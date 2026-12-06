@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 from shetabpy.core.asgi import HTTPHandler
 
@@ -24,6 +24,9 @@ MIDDLEWARE_META_ATTR = "__shetab_middleware_meta__"
 CACHE_CONTROL_META_ATTR = "__shetab_cache_control_meta__"
 RESPONSE_HEADER_META_ATTR = "__shetab_response_header_meta__"
 SERVER_CACHE_META_ATTR = "__shetab_server_cache_meta__"
+RATE_LIMIT_META_ATTR = "__shetab_rate_limit_meta__"
+CSRF_META_ATTR = "__shetab_csrf_meta__"
+CSRF_EXEMPT_META_ATTR = "__shetab_csrf_exempt_meta__"
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +86,47 @@ def get_server_cache_metadata(obj: object) -> ServerCacheMetadata | None:
     """Return attached ServerCacheMetadata from *obj*, or None."""
     raw = getattr(obj, SERVER_CACHE_META_ATTR, None)
     return raw if isinstance(raw, ServerCacheMetadata) else None
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimitMetadata:
+    """Immutable rate-limiting rule metadata attached by @RateLimit."""
+
+    requests: int
+    window_seconds: int
+    key: Literal["ip", "user"] | Callable[..., str] = "ip"
+    scope_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CsrfMetadata:
+    """Immutable marker attached by @Csrf to require CSRF validation."""
+
+
+@dataclass(frozen=True, slots=True)
+class CsrfExemptMetadata:
+    """Immutable marker attached by @CsrfExempt to exempt a route or controller."""
+
+
+def get_rate_limit_metadata(obj: object) -> tuple[RateLimitMetadata, ...]:
+    """Return tuple of attached RateLimitMetadata rules from *obj*."""
+    raw = getattr(obj, RATE_LIMIT_META_ATTR, None)
+    if isinstance(raw, tuple):
+        return tuple(
+            item for item in cast("tuple[object, ...]", raw) if isinstance(item, RateLimitMetadata)
+        )
+    return ()
+
+
+def get_csrf_metadata(obj: object) -> CsrfMetadata | None:
+    """Return attached CsrfMetadata from *obj*, or None."""
+    raw = getattr(obj, CSRF_META_ATTR, None)
+    return raw if isinstance(raw, CsrfMetadata) else None
+
+
+def is_csrf_exempt_target(obj: object) -> bool:
+    """Return True if *obj* was decorated with @CsrfExempt."""
+    return isinstance(getattr(obj, CSRF_EXEMPT_META_ATTR, None), CsrfExemptMetadata)
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,3 +228,5 @@ class RouteDefinition:
     cache_control: CacheControlMetadata | None = None
     response_headers: tuple[tuple[bytes, bytes], ...] = ()
     server_cache: ServerCacheMetadata | None = None
+    rate_limits: tuple[RateLimitMetadata, ...] = ()
+    csrf_required: bool | None = None

@@ -16,10 +16,14 @@ from shetabpy.core.metadata import (
     AuthMetadata,
     CacheControlMetadata,
     ParamSpec,
+    RateLimitMetadata,
     ResponseSpec,
     RouteDefinition,
     RouteMetadata,
+    get_csrf_metadata,
+    get_rate_limit_metadata,
     get_server_cache_metadata,
+    is_csrf_exempt_target,
 )
 from shetabpy.di.scopes import extract_inject_type
 from shetabpy.exceptions import DuplicateRouteError, RouteValidationError
@@ -237,6 +241,8 @@ def build_route_definition(
     parent_middlewares: tuple[Middleware, ...] = (),
     parent_cache_control: CacheControlMetadata | None = None,
     parent_response_headers: tuple[tuple[str, str], ...] = (),
+    parent_rate_limits: tuple[RateLimitMetadata, ...] = (),
+    parent_csrf: bool | None = None,
 ) -> RouteDefinition:
     """Validate *handler* + *metadata* and produce an immutable RouteDefinition."""
     if not callable(handler):
@@ -260,6 +266,22 @@ def build_route_definition(
     else:
         resolved_auth = parent_auth
         resolved_is_public = False
+
+    route_rl = get_rate_limit_metadata(handler)
+    resolved_rate_limits = route_rl if route_rl else parent_rate_limits
+
+    route_csrf = get_csrf_metadata(handler)
+    route_csrf_exempt = is_csrf_exempt_target(handler)
+    if route_csrf is not None and route_csrf_exempt:
+        raise RouteValidationError(
+            f"Route {handler.__qualname__!r} cannot be decorated with both @Csrf and @CsrfExempt."
+        )
+    if route_csrf_exempt:
+        resolved_csrf: bool | None = False
+    elif route_csrf is not None:
+        resolved_csrf = True
+    else:
+        resolved_csrf = parent_csrf
 
     resolved_middlewares = (
         *parent_middlewares,
@@ -710,6 +732,8 @@ def build_route_definition(
         cache_control=resolved_cache_control,
         response_headers=resolved_response_headers,
         server_cache=server_cache_meta,
+        rate_limits=resolved_rate_limits,
+        csrf_required=resolved_csrf,
     )
 
 
@@ -795,6 +819,17 @@ class RouteRegistry:
         )
         ctrl_cache_control = get_cache_control_metadata(controller_cls)
         ctrl_response_headers = get_response_header_metadata(controller_cls)
+        ctrl_rate_limits = get_rate_limit_metadata(controller_cls)
+        ctrl_csrf_meta = get_csrf_metadata(controller_cls)
+        ctrl_csrf_exempt = is_csrf_exempt_target(controller_cls)
+        if ctrl_csrf_meta is not None and ctrl_csrf_exempt:
+            raise RouteValidationError(
+                f"Controller {controller_cls.__qualname__!r} cannot be decorated with "
+                "both @Csrf and @CsrfExempt."
+            )
+        ctrl_csrf: bool | None = (
+            False if ctrl_csrf_exempt else (True if ctrl_csrf_meta is not None else None)
+        )
 
         for attr_name in controller_cls.__dict__:
             raw_attr = controller_cls.__dict__[attr_name]
@@ -817,6 +852,8 @@ class RouteRegistry:
                         parent_middlewares=ctrl_middlewares,
                         parent_cache_control=ctrl_cache_control,
                         parent_response_headers=ctrl_response_headers,
+                        parent_rate_limits=ctrl_rate_limits,
+                        parent_csrf=ctrl_csrf,
                     )
                 )
 
@@ -844,6 +881,8 @@ class RouteRegistry:
                     parent_auth=entry.auth,
                     parent_is_public=entry.is_public,
                     parent_middlewares=entry.middlewares,
+                    parent_rate_limits=entry.rate_limits,
+                    parent_csrf=entry.csrf,
                 )
             )
 

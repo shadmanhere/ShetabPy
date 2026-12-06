@@ -13,6 +13,7 @@ from shetabpy.cache import CacheConfig
 from shetabpy.cli.main import main
 from shetabpy.config import ShetabConfig
 from shetabpy.database import DatabaseConfig
+from shetabpy.http.rate_limit import RateLimitConfig
 
 
 def _create_cli_app_module(root: Path, mod_name: str, *, duplicate: bool = False) -> None:
@@ -381,6 +382,7 @@ def test_cli_new_generates_documented_env_example(
         | {"SHETAB_COMPILED_APP"}
         | {f"SHETAB_DB_{name.upper()}" for name in DatabaseConfig.model_fields}
         | {f"SHETAB_CACHE_{name.upper()}" for name in CacheConfig.model_fields}
+        | {f"SHETAB_RATE_LIMIT_{name.upper()}" for name in RateLimitConfig.model_fields}
     )
     assert set(parsed) == expected_keys
     assert parsed["SHETAB_COMPILED_APP"] == ".shetab/compiled_app.py"
@@ -424,6 +426,16 @@ def test_cli_new_generates_documented_env_example(
     assert cache_cfg.default_ttl == 300
     assert cache_cfg.fail_open is True
     assert cache_cfg.socket_timeout == 2.0
+    assert app_cfg.trusted_proxies == ()
+
+    rl_cfg = RateLimitConfig()
+    assert rl_cfg.backend == "cache"
+    assert rl_cfg.enabled is True
+    assert rl_cfg.key_prefix == "shetab:rl:"
+    assert rl_cfg.dir == ".shetab/ratelimit"
+    assert rl_cfg.url is None
+    assert rl_cfg.max_entries == 50_000
+    assert rl_cfg.fail_open is True
 
 
 async def test_cli_generate_module_and_individual_files_end_to_end(

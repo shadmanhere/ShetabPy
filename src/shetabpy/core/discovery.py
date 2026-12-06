@@ -16,6 +16,7 @@ from typing import cast
 
 from shetabpy.di.providers import get_provider_metadata, get_service_metadata
 from shetabpy.exceptions import CompilationError
+from shetabpy.http.csrf import CSRFConfig
 from shetabpy.http.security import CORSConfig, SecurityHeadersConfig
 from shetabpy.rendering.images.types import (
     DEFAULT_DEVICE_SIZES,
@@ -50,6 +51,9 @@ _SHETAB_DECORATOR_NAMES: frozenset[str] = frozenset(
         "Cache",
         "CacheControl",
         "ResponseHeader",
+        "RateLimit",
+        "Csrf",
+        "CsrfExempt",
         "Service",
         "Provider",
     }
@@ -82,6 +86,8 @@ class AppBuildSettings:
     react: ReactConfig | None = None
     images: ImageConfig | None = None
     require_auth_by_default: bool = False
+    csrf: CSRFConfig | None = None
+    trusted_proxies: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +188,14 @@ def _extract_app_settings(
     images_cfg = images_raw if isinstance(images_raw, ImageConfig) else None
     require_auth_raw = getattr(cfg_obj, "require_auth_by_default", False)
     require_auth_default = require_auth_raw if isinstance(require_auth_raw, bool) else False
+    trusted_proxies_raw = getattr(cfg_obj, "trusted_proxies", ())
+    trusted_proxies = (
+        tuple(str(x) for x in cast("tuple[object, ...]", trusted_proxies_raw))
+        if isinstance(trusted_proxies_raw, tuple)
+        else ()
+    )
+    csrf_raw = getattr(app_obj, "csrf_config", None)
+    csrf_cfg = csrf_raw if isinstance(csrf_raw, CSRFConfig) else None
     return AppBuildSettings(
         cors=cors,
         security_headers=security_headers,
@@ -194,6 +208,8 @@ def _extract_app_settings(
         react=react_cfg,
         images=images_cfg,
         require_auth_by_default=require_auth_default,
+        csrf=csrf_cfg,
+        trusted_proxies=trusted_proxies,
     )
 
 

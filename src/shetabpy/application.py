@@ -56,7 +56,13 @@ from shetabpy.exceptions import (
     LifecycleError,
     serialize_error,
 )
+from shetabpy.http.csrf import CSRFConfig, csrf_cookie_middleware
 from shetabpy.http.middleware import Middleware, build_middleware_chain
+from shetabpy.http.rate_limit import (
+    RateLimitBackend,
+    RateLimitConfig,
+    create_rate_limit_backend,
+)
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
 from shetabpy.http.security import (
@@ -184,6 +190,9 @@ class Shetab:
         images: ImageConfig | None = None,
         cache: CacheConfig | None = None,
         cache_backend: CacheBackend | None = None,
+        rate_limit: RateLimitConfig | None = None,
+        rate_limit_backend: RateLimitBackend | None = None,
+        csrf: CSRFConfig | None = None,
         require_auth_by_default: bool | None = None,
         auto_discover: bool = True,
     ) -> None:
@@ -235,6 +244,18 @@ class Shetab:
             if cache_backend is not None
             else create_cache_backend(self._cache_config)
         )
+        self._rate_limit_config: RateLimitConfig = (
+            rate_limit if rate_limit is not None else RateLimitConfig()
+        )
+        self._rate_limit_backend: RateLimitBackend = (
+            rate_limit_backend
+            if rate_limit_backend is not None
+            else create_rate_limit_backend(
+                self._rate_limit_config,
+                cache_backend=self._cache_backend,
+            )
+        )
+        self._csrf_config: CSRFConfig | None = csrf
         self._react_pool: NodeSSRPool | None = None
         self._react_lifecycle_attached: bool = False
         self._compiled: CompiledApplication | None = None
@@ -247,9 +268,23 @@ class Shetab:
             self.container.graph.add_instance(CacheConfig, self._cache_config, replace=True)
         if self.container.graph.get(CacheBackend) is None:
             self.container.graph.add_instance(CacheBackend, self._cache_backend, replace=True)
+        if self.container.graph.get(RateLimitConfig) is None:
+            self.container.graph.add_instance(
+                RateLimitConfig, self._rate_limit_config, replace=True
+            )
+        if self.container.graph.get(RateLimitBackend) is None:
+            self.container.graph.add_instance(
+                RateLimitBackend, self._rate_limit_backend, replace=True
+            )
 
         async def _cache_startup() -> None:
             await self._cache_backend.startup()
+
+        async def _rl_startup() -> None:
+            await self._rate_limit_backend.startup()
+
+        async def _rl_shutdown() -> None:
+            await self._rate_limit_backend.shutdown()
 
         async def _cache_shutdown() -> None:
             await self._cache_backend.shutdown()
@@ -261,8 +296,10 @@ class Shetab:
             await self.container.shutdown()
 
         self.lifecycle.on_startup(_cache_startup)
+        self.lifecycle.on_startup(_rl_startup)
         self.lifecycle.on_startup(_di_startup)
         self.lifecycle.on_shutdown(_di_shutdown)
+        self.lifecycle.on_shutdown(_rl_shutdown)
         self.lifecycle.on_shutdown(_cache_shutdown)
 
         if http_handler is not None:
@@ -291,6 +328,8 @@ class Shetab:
             body_size_limit_middleware(self.config.max_request_body_bytes),
             *self._middlewares,
         ]
+        if self._csrf_config is not None:
+            inner_chain.append(csrf_cookie_middleware(self._csrf_config))
         wrapped_handler = build_middleware_chain(self._http_handler, inner_chain)
         if self._cors_config is None and self._security_headers_config is None:
             return wrapped_handler
@@ -331,6 +370,8 @@ class Shetab:
             react_config=self._react_config,
             cache_config=self._cache_config,
             cache_backend=self._cache_backend,
+            rate_limit_config=self._rate_limit_config,
+            rate_limit_backend=self._rate_limit_backend,
         )
         self.container.graph = di_graph
         needs_template_engine = (
@@ -402,6 +443,9 @@ class Shetab:
             require_auth_by_default=self.config.require_auth_by_default,
             cache_config=self._cache_config,
             cache_backend=self._cache_backend,
+            rate_limit_config=self._rate_limit_config,
+            rate_limit_backend=self._rate_limit_backend,
+            csrf_config=self._csrf_config,
         )
         self._compiled = compiled
         self._http_handler = compiled.http_handler
@@ -415,6 +459,21 @@ class Shetab:
     def cache_backend(self) -> CacheBackend:
         """Return the CacheBackend instance configured on this application."""
         return self._cache_backend
+
+    @property
+    def rate_limit_config(self) -> RateLimitConfig:
+        """Return the RateLimitConfig configured on this application."""
+        return self._rate_limit_config
+
+    @property
+    def rate_limit_backend(self) -> RateLimitBackend:
+        """Return the RateLimitBackend instance configured on this application."""
+        return self._rate_limit_backend
+
+    @property
+    def csrf_config(self) -> CSRFConfig | None:
+        """Return the CSRFConfig configured on this application, if any."""
+        return self._csrf_config
 
     @property
     def registry(self) -> RouteRegistry | None:
@@ -794,6 +853,7 @@ class Shetab:
             request_id=request_id,
             method=scope["method"],
             path=scope["path"],
+            trusted_proxies=self.config.trusted_proxies,
         )
         token = set_request_context(context)
         render_token = set_active_render_mode(self._render_registry.default_mode)

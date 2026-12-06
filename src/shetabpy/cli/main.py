@@ -431,6 +431,10 @@ SHETAB_MAX_REQUEST_BODY_BYTES=1048576
 # When true, routes without @Authorize still require a valid AuthIdentity unless @Public.
 SHETAB_REQUIRE_AUTH_BY_DEFAULT=false
 
+# Comma-separated or JSON list of trusted proxy IPs or CIDRs (or '*' for any proxy).
+# Only forwarded headers from immediate peers matching these entries affect Request.client_ip.
+SHETAB_TRUSTED_PROXIES=
+
 # ==============================================================================
 # AOT Runtime Entrypoint (shetabpy.deployment.adapters)
 # ==============================================================================
@@ -508,6 +512,33 @@ SHETAB_CACHE_FAIL_OPEN=true
 
 # Redis socket connect/read timeout in seconds (float > 0; used when backend=redis).
 SHETAB_CACHE_SOCKET_TIMEOUT=2.0
+
+# ==============================================================================
+# Rate Limit Configuration (RateLimitConfig, prefix: SHETAB_RATE_LIMIT_)
+# ==============================================================================
+
+# Rate limit backend: cache | memory | filesystem | redis | noop | pkg.mod:factory.
+# Default is 'cache' (delegates to CacheBackend with isolated key_prefix).
+SHETAB_RATE_LIMIT_BACKEND=cache
+
+# Master kill-switch for @RateLimit enforcement (true | false).
+SHETAB_RATE_LIMIT_ENABLED=true
+
+# Key prefix prepended to all rate-limit bucket counters.
+SHETAB_RATE_LIMIT_KEY_PREFIX=shetab:rl:
+
+# Directory used when SHETAB_RATE_LIMIT_BACKEND=filesystem.
+SHETAB_RATE_LIMIT_DIR=.shetab/ratelimit
+
+# Dedicated Redis URL when SHETAB_RATE_LIMIT_BACKEND=redis.
+# Falls back to CacheConfig URL when using backend=cache.
+SHETAB_RATE_LIMIT_URL=
+
+# Maximum bucket entries when using dedicated memory or filesystem backends (integer >= 1).
+SHETAB_RATE_LIMIT_MAX_ENTRIES=50000
+
+# Allow requests through if the rate-limit backend errors (true | false).
+SHETAB_RATE_LIMIT_FAIL_OPEN=true
 """
 
 

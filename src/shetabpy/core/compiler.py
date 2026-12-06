@@ -39,9 +39,11 @@ from shetabpy.core.metadata import (
     HTML_RENDER_MODES,
     AuthMetadata,
     ParamSpec,
+    RateLimitMetadata,
     RenderMode,
     RouteDefinition,
     ServerCacheMetadata,
+    get_rate_limit_metadata,
     get_server_cache_metadata,
 )
 from shetabpy.di.container import UNSET, DIContainer
@@ -101,6 +103,8 @@ from shetabpy.typescript.schemas import render_openapi_json
 
 if TYPE_CHECKING:
     from shetabpy.cache import CacheBackend, CacheConfig
+    from shetabpy.http.csrf import CSRFConfig
+    from shetabpy.http.rate_limit import RateLimitBackend, RateLimitConfig
 
 _TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "f", "no", "n", "off"})
@@ -242,6 +246,27 @@ def resolve_server_cache_metadata_from_target(
     if meta is None:
         raise CompilationError(f"Expected @Cache metadata on AOT target {raw_handler!r}.")
     return meta
+
+
+def resolve_rate_limit_metadata_from_target(
+    target: object,
+    *,
+    is_controller: bool = False,
+    method_name: str | None = None,
+) -> tuple[RateLimitMetadata, ...]:
+    """Resolve compile-time RateLimitMetadata from an imported AOT handler or controller."""
+    raw_handler = target
+    if is_controller:
+        ctrl_rules = get_rate_limit_metadata(target)
+        if method_name is not None:
+            raw_handler = cast("type[object]", target).__dict__[method_name]
+        method_rules = get_rate_limit_metadata(raw_handler)
+        resolved = method_rules if method_rules else ctrl_rules
+    else:
+        resolved = get_rate_limit_metadata(raw_handler)
+    if not resolved:
+        raise CompilationError(f"Expected @RateLimit metadata on AOT target {raw_handler!r}.")
+    return resolved
 
 
 def coerce_bool(raw: str, param_name: str, *, location: str = "param") -> bool:
@@ -432,11 +457,18 @@ def build_di_graph(
     config: ShetabConfig | None = None,
     cache_config: CacheConfig | None = None,
     cache_backend: CacheBackend | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    rate_limit_backend: RateLimitBackend | None = None,
     existing_graph: DependencyGraph | None = None,
     discovered: DiscoveryResult | None = None,
 ) -> DependencyGraph:
     """Discover, register, and validate the DependencyGraph for *registry*."""
     from shetabpy.cache import CacheBackend, CacheConfig, create_cache_backend
+    from shetabpy.http.rate_limit import (
+        RateLimitBackend,
+        RateLimitConfig,
+        create_rate_limit_backend,
+    )
 
     graph = existing_graph if existing_graph is not None else DependencyGraph()
     resolved_config = config if config is not None else ShetabConfig()
@@ -445,11 +477,33 @@ def build_di_graph(
     resolved_cache_cfg = cache_config if cache_config is not None else CacheConfig()
     if graph.get(CacheConfig) is None:
         graph.add_instance(CacheConfig, resolved_cache_cfg, replace=True)
+    resolved_cache_backend = cache_backend
     if graph.get(CacheBackend) is None:
-        resolved_cache_backend = (
-            cache_backend if cache_backend is not None else create_cache_backend(resolved_cache_cfg)
-        )
+        if resolved_cache_backend is None:
+            resolved_cache_backend = create_cache_backend(resolved_cache_cfg)
         graph.add_instance(CacheBackend, resolved_cache_backend, replace=True)
+    else:
+        existing_cb_spec = graph.get(CacheBackend)
+        if (
+            resolved_cache_backend is None
+            and existing_cb_spec is not None
+            and existing_cb_spec.kind == "instance"
+        ):
+            resolved_cache_backend = cast("CacheBackend", existing_cb_spec.target)
+
+    resolved_rl_cfg = rate_limit_config if rate_limit_config is not None else RateLimitConfig()
+    if graph.get(RateLimitConfig) is None:
+        graph.add_instance(RateLimitConfig, resolved_rl_cfg, replace=True)
+    if graph.get(RateLimitBackend) is None:
+        resolved_rl_backend = (
+            rate_limit_backend
+            if rate_limit_backend is not None
+            else create_rate_limit_backend(
+                resolved_rl_cfg,
+                cache_backend=resolved_cache_backend,
+            )
+        )
+        graph.add_instance(RateLimitBackend, resolved_rl_backend, replace=True)
 
     scan_result = (
         discovered if discovered is not None else (discover_from_modules(scan) if scan else None)
@@ -503,6 +557,8 @@ def build_application_bundle(
     react_config: ReactConfig | None = None,
     cache_config: CacheConfig | None = None,
     cache_backend: CacheBackend | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    rate_limit_backend: RateLimitBackend | None = None,
 ) -> ApplicationBundle:
     """Discover routes, DI graph, and app-level HTTP/security settings in one pass."""
     discovered = discover_from_modules(scan) if scan else None
@@ -542,6 +598,8 @@ def build_application_bundle(
         config=config,
         cache_config=cache_config,
         cache_backend=cache_backend,
+        rate_limit_config=rate_limit_config,
+        rate_limit_backend=rate_limit_backend,
         discovered=discovered,
     )
     return ApplicationBundle(registry=registry, di_graph=di_graph, app_settings=app_settings)
@@ -559,6 +617,8 @@ def build_application_components(
     react_config: ReactConfig | None = None,
     cache_config: CacheConfig | None = None,
     cache_backend: CacheBackend | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    rate_limit_backend: RateLimitBackend | None = None,
 ) -> tuple[RouteRegistry, DependencyGraph]:
     """Perform single-pass discovery and build validated RouteRegistry + DependencyGraph."""
     bundle = build_application_bundle(
@@ -572,6 +632,8 @@ def build_application_components(
         react_config=react_config,
         cache_config=cache_config,
         cache_backend=cache_backend,
+        rate_limit_config=rate_limit_config,
+        rate_limit_backend=rate_limit_backend,
     )
     return (bundle.registry, bundle.di_graph)
 
@@ -631,6 +693,9 @@ def _build_specialized_route_handler(
     require_auth_by_default: bool = False,
     cache_config: CacheConfig | None = None,
     cache_backend: CacheBackend | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    rate_limit_backend: RateLimitBackend | None = None,
+    csrf_config: CSRFConfig | None = None,
 ) -> _CompiledDispatchFn:
     has_route_di = bool(route_def.di_params)
     has_ctrl_di = bool(route_def.controller_di_params)
@@ -667,6 +732,23 @@ def _build_specialized_route_handler(
     )
     default_headers = route_def.response_headers
     server_cache_meta = route_def.server_cache
+    rate_limits_meta = route_def.rate_limits
+    effective_csrf_cfg: CSRFConfig | None
+    if route_def.csrf_required is False:
+        effective_csrf_cfg = None
+    elif route_def.csrf_required is True:
+        if csrf_config is not None:
+            effective_csrf_cfg = csrf_config
+        else:
+            from shetabpy.http.csrf import CSRFConfig as _RuntimeCSRFConfig
+
+            effective_csrf_cfg = _RuntimeCSRFConfig()
+    else:
+        effective_csrf_cfg = csrf_config
+
+    needs_outer_auth = effective_auth is not None and (
+        server_cache_meta is not None or bool(rate_limits_meta) or effective_csrf_cfg is not None
+    )
 
     def _finalize_dispatch(inner: _CompiledDispatchFn) -> _CompiledDispatchFn:
         wrapped: _CompiledDispatchFn = inner
@@ -701,14 +783,58 @@ def _build_specialized_route_handler(
                 active_cache_cfg,
                 default_namespace=f"{route_def.handler_module}.{route_def.handler_qualname}",
             )
-            if effective_auth is not None:
-                wrapped = wrap_route_handler_with_auth(
-                    wrapped,
-                    effective_auth.scopes,
-                    www_authenticate=effective_auth.www_authenticate,
-                    render_mode=effective_mode,
-                    set_render_mode=needs_render_mode_ctx,
-                )
+        if effective_csrf_cfg is not None:
+            from shetabpy.http.csrf import wrap_route_handler_with_csrf
+
+            wrapped = wrap_route_handler_with_csrf(
+                wrapped,
+                effective_csrf_cfg,
+                max_body_bytes=max_body_bytes,
+                render_mode=effective_mode,
+                set_render_mode=needs_render_mode_ctx,
+            )
+        if rate_limits_meta:
+            from shetabpy.http.rate_limit import (
+                RateLimitBackend,
+                RateLimitConfig,
+                create_rate_limit_backend,
+                wrap_route_handler_with_rate_limit,
+            )
+
+            active_rl_cfg = rate_limit_config
+            if active_rl_cfg is None and container is not None:
+                rl_cfg_spec = container.graph.get(RateLimitConfig)
+                if rl_cfg_spec is not None and rl_cfg_spec.kind == "instance":
+                    active_rl_cfg = cast("RateLimitConfig", rl_cfg_spec.target)
+            if active_rl_cfg is None:
+                active_rl_cfg = RateLimitConfig()
+
+            active_rl_backend = rate_limit_backend
+            if active_rl_backend is None and container is not None:
+                rl_backend_spec = container.graph.get(RateLimitBackend)
+                if rl_backend_spec is not None and rl_backend_spec.kind == "instance":
+                    active_rl_backend = cast("RateLimitBackend", rl_backend_spec.target)
+            if active_rl_backend is None:
+                active_rl_backend = create_rate_limit_backend(active_rl_cfg)
+
+            wrapped = wrap_route_handler_with_rate_limit(
+                wrapped,
+                rate_limits_meta,
+                active_rl_backend,
+                active_rl_cfg,
+                default_scope=f"{route_def.method}:{route_def.normalized_path}",
+                render_mode=effective_mode,
+                set_render_mode=needs_render_mode_ctx,
+            )
+        if needs_outer_auth:
+            assert effective_auth is not None
+            wrapped = wrap_route_handler_with_auth(
+                wrapped,
+                effective_auth.scopes,
+                www_authenticate=effective_auth.www_authenticate,
+                render_mode=effective_mode,
+                set_render_mode=needs_render_mode_ctx,
+            )
         if route_def.middlewares:
             wrapped = wrap_route_handler_with_middlewares(
                 wrapped,
@@ -814,7 +940,7 @@ def _build_specialized_route_handler(
             del path_params
             if needs_render_mode_ctx:
                 set_active_render_mode(effective_mode)
-            if effective_auth is not None and server_cache_meta is None:
+            if effective_auth is not None and not needs_outer_auth:
                 require_auth(
                     effective_auth.scopes,
                     www_authenticate=effective_auth.www_authenticate,
@@ -1007,7 +1133,7 @@ def _build_specialized_route_handler(
     ) -> None:
         if needs_render_mode_ctx:
             set_active_render_mode(effective_mode)
-        if effective_auth is not None and server_cache_meta is None:
+        if effective_auth is not None and not needs_outer_auth:
             require_auth(
                 effective_auth.scopes,
                 www_authenticate=effective_auth.www_authenticate,
@@ -1119,6 +1245,9 @@ def compile_registry(
     require_auth_by_default: bool = False,
     cache_config: CacheConfig | None = None,
     cache_backend: CacheBackend | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    rate_limit_backend: RateLimitBackend | None = None,
+    csrf_config: CSRFConfig | None = None,
 ) -> CompiledApplication:
     """Compile a frozen RouteRegistry into an O(1)+trie ASGI HTTPHandler."""
     registry.freeze()
@@ -1131,6 +1260,9 @@ def compile_registry(
             require_auth_by_default=require_auth_by_default,
             cache_config=cache_config,
             cache_backend=cache_backend,
+            rate_limit_config=rate_limit_config,
+            rate_limit_backend=rate_limit_backend,
+            csrf_config=csrf_config,
         )
     )
     image_responder = ImageOptimizerResponder(images_config) if images_config is not None else None
@@ -1454,8 +1586,22 @@ def render_compiled_app_source(
     has_di_routes = any(r.di_params or r.controller_di_params for r in active_runtime_routes)
     has_di = has_di_providers or has_di_routes
     has_cached_routes = any(r.server_cache is not None for r in active_runtime_routes)
+    has_rate_limited_routes = any(bool(r.rate_limits) for r in active_runtime_routes)
     has_default_headers = any(bool(r.response_headers) for r in active_runtime_routes)
-    uses_matcher_builder = has_di or has_cached_routes
+    uses_matcher_builder = has_di or has_cached_routes or has_rate_limited_routes
+
+    has_app_csrf = app_settings is not None and app_settings.csrf is not None
+    has_route_csrf_wrappers = any(
+        r.csrf_required is True or (r.csrf_required is None and has_app_csrf)
+        for r in active_runtime_routes
+    )
+    needs_standalone_csrf_default = (
+        any(r.csrf_required is True for r in active_runtime_routes) and not has_app_csrf
+    )
+    has_csrf_config_usage = has_app_csrf or needs_standalone_csrf_default
+    effective_trusted_proxies: tuple[str, ...] = (
+        app_settings.trusted_proxies if app_settings is not None else ()
+    )
 
     ssg_route_by_path: dict[str, RouteDefinition] = {
         r.normalized_path: r for idx, r in enumerate(routes) if effective_modes[idx] == "ssg"
@@ -1500,7 +1646,12 @@ def render_compiled_app_source(
     )
     has_cached_route_auth = any(
         effective_auths[idx] is not None
-        and route_def.server_cache is not None
+        and (
+            route_def.server_cache is not None
+            or bool(route_def.rate_limits)
+            or route_def.csrf_required is True
+            or (route_def.csrf_required is None and has_app_csrf)
+        )
         and not (
             effective_modes[idx] == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes
         )
@@ -1540,6 +1691,17 @@ def render_compiled_app_source(
         cond_ok = cache_meta.condition is None or _is_top_level_symbol(cache_meta.condition)
         if not (key_ok and cond_ok):
             needs_resolve_cache_meta_helper = True
+    needs_rl_meta_type = False
+    needs_resolve_rl_meta_helper = False
+    for route_def in active_runtime_routes:
+        if not route_def.rate_limits:
+            continue
+        needs_rl_meta_type = True
+        if not all(
+            isinstance(rule.key, str) or _is_top_level_symbol(rule.key)
+            for rule in route_def.rate_limits
+        ):
+            needs_resolve_rl_meta_helper = True
     needs_resolve_route_mw_helper = False
     for idx, route_def in enumerate(routes):
         if not route_def.middlewares or (
@@ -1685,6 +1847,19 @@ def render_compiled_app_source(
     cache_imports = ["CacheBackend", "CacheConfig", "create_cache_backend"]
     if has_cached_routes:
         cache_imports.append("wrap_route_handler_with_cache")
+    rl_imports = ["RateLimitBackend", "RateLimitConfig", "create_rate_limit_backend"]
+    if has_rate_limited_routes:
+        rl_imports.append("wrap_route_handler_with_rate_limit")
+    csrf_imports: list[str] = []
+    if has_csrf_config_usage:
+        csrf_imports.append("CSRFConfig")
+    if has_route_csrf_wrappers:
+        csrf_imports.append("wrap_route_handler_with_csrf")
+    meta_imports: list[str] = []
+    if needs_rl_meta_type:
+        meta_imports.append("RateLimitMetadata")
+    if needs_server_cache_meta_type:
+        meta_imports.append("ServerCacheMetadata")
     lines: list[str] = [
         '"""Auto-generated by `shetabpy build`. Do not edit manually."""',
         "",
@@ -1709,6 +1884,7 @@ def render_compiled_app_source(
         "    parse_header_map,",
         "    parse_query_params,",
         "    read_request_body,",
+        *(["    resolve_rate_limit_metadata_from_target,"] if needs_resolve_rl_meta_helper else []),
         *(["    resolve_route_middlewares_from_targets,"] if needs_resolve_route_mw_helper else []),
         *(
             ["    resolve_server_cache_metadata_from_target,"]
@@ -1721,10 +1897,12 @@ def render_compiled_app_source(
         *(["    wrap_send_with_default_headers,"] if needs_default_headers_helper else []),
         ")",
         *(
-            ["from shetabpy.core.metadata import ServerCacheMetadata"]
-            if needs_server_cache_meta_type
+            [f"from shetabpy.core.metadata import {', '.join(meta_imports)}"]
+            if meta_imports
             else []
         ),
+        *([f"from shetabpy.http.csrf import {', '.join(csrf_imports)}"] if csrf_imports else []),
+        f"from shetabpy.http.rate_limit import {', '.join(rl_imports)}",
         "from shetabpy.http.request import Request",
         "from shetabpy.http.response import Response",
     ]
@@ -1805,11 +1983,15 @@ def render_compiled_app_source(
                 "    config: ShetabConfig,",
                 "    cache_config: CacheConfig,",
                 "    cache_backend: CacheBackend,",
+                "    rate_limit_config: RateLimitConfig,",
+                "    rate_limit_backend: RateLimitBackend,",
                 ") -> DependencyGraph:",
                 "    graph = DependencyGraph()",
                 "    graph.add_instance(ShetabConfig, config, replace=True)",
                 "    graph.add_instance(CacheConfig, cache_config, replace=True)",
                 "    graph.add_instance(CacheBackend, cache_backend, replace=True)",
+                "    graph.add_instance(RateLimitConfig, rate_limit_config, replace=True)",
+                "    graph.add_instance(RateLimitBackend, rate_limit_backend, replace=True)",
             ]
         )
         if di_graph is not None:
@@ -1988,9 +2170,15 @@ def render_compiled_app_source(
                 f"{indent[:-4] if uses_matcher_builder else ''}) -> None:",
             ]
         )
+        route_csrf_active = route_def.csrf_required is True or (
+            route_def.csrf_required is None and has_app_csrf
+        )
+        route_needs_outer_auth = effective_auth is not None and (
+            route_def.server_cache is not None or bool(route_def.rate_limits) or route_csrf_active
+        )
         if route_sets_render_ctx:
             handler_lines.append(f"{indent}set_active_render_mode({effective_mode!r})")
-        if effective_auth is not None and route_def.server_cache is None:
+        if effective_auth is not None and not route_needs_outer_auth:
             handler_lines.append(
                 f"{indent}require_auth("
                 f"{effective_auth.scopes!r}, "
@@ -2408,21 +2596,101 @@ def render_compiled_app_source(
                 ]
             )
             current_fn = cached_fn
-            if effective_auth is not None:
-                auth_fn = f"_auth_route_{idx}"
-                matcher_lines.extend(
-                    [
-                        f"{matcher_indent}{auth_fn} = wrap_route_handler_with_auth(",
-                        f"{matcher_indent}    {current_fn},",
-                        f"{matcher_indent}    {effective_auth.scopes!r},",
-                        f"{matcher_indent}    "
-                        f"www_authenticate={effective_auth.www_authenticate!r},",
-                        f"{matcher_indent}    render_mode={effective_mode!r},",
-                        f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
-                        f"{matcher_indent})",
-                    ]
+
+        if route_csrf_active:
+            csrf_fn = f"_csrf_route_{idx}"
+            csrf_cfg_expr = "_DEFAULT_CSRF" if has_app_csrf else "_ROUTE_CSRF_DEFAULT"
+            matcher_lines.extend(
+                [
+                    f"{matcher_indent}{csrf_fn} = wrap_route_handler_with_csrf(",
+                    f"{matcher_indent}    {current_fn},",
+                    f"{matcher_indent}    {csrf_cfg_expr},",
+                    f"{matcher_indent}    max_body_bytes={max_body_bytes!r},",
+                    f"{matcher_indent}    render_mode={effective_mode!r},",
+                    f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
+                    f"{matcher_indent})",
+                ]
+            )
+            current_fn = csrf_fn
+
+        if route_def.rate_limits:
+            rl_var = f"_ROUTE_RL_{idx}"
+            all_rl_keys_importable = all(
+                isinstance(rule.key, str) or _is_top_level_symbol(rule.key)
+                for rule in route_def.rate_limits
+            )
+            if all_rl_keys_importable:
+                adapter_lines.append(f"{rl_var}: tuple[RateLimitMetadata, ...] = (")
+                for rule in route_def.rate_limits:
+                    if isinstance(rule.key, str):
+                        rl_key_expr = repr(rule.key)
+                    else:
+                        rl_key_expr = imports.add(rule.key.__module__, rule.key.__qualname__)
+                    adapter_lines.append(
+                        f"    RateLimitMetadata("
+                        f"requests={rule.requests!r}, "
+                        f"window_seconds={rule.window_seconds!r}, "
+                        f"key={rl_key_expr}, "
+                        f"scope_name={rule.scope_name!r}),"
+                    )
+                adapter_lines.append(")")
+            elif (
+                route_def.router_module is not None
+                and route_def.router_name is not None
+                and route_def.router_entry_index is not None
+            ):
+                router_rl_alias = imports.add(route_def.router_module, route_def.router_name)
+                adapter_lines.append(
+                    f"{rl_var}: tuple[RateLimitMetadata, ...] = "
+                    "resolve_rate_limit_metadata_from_target("
+                    f"{router_rl_alias}.entry_handler({route_def.router_entry_index}))"
                 )
-                current_fn = auth_fn
+            elif route_def.controller_cls is not None:
+                adapter_lines.append(
+                    f"{rl_var}: tuple[RateLimitMetadata, ...] = "
+                    "resolve_rate_limit_metadata_from_target("
+                    f"{handler_alias}, is_controller=True, "
+                    f"method_name={route_def.handler.__name__!r})"
+                )
+            else:
+                adapter_lines.append(
+                    f"{rl_var}: tuple[RateLimitMetadata, ...] = "
+                    "resolve_rate_limit_metadata_from_target("
+                    f"{handler_alias})"
+                )
+
+            rl_fn = f"_rl_route_{idx}"
+            default_rl_scope = f"{route_def.method}:{route_def.normalized_path}"
+            matcher_lines.extend(
+                [
+                    f"{matcher_indent}{rl_fn} = wrap_route_handler_with_rate_limit(",
+                    f"{matcher_indent}    {current_fn},",
+                    f"{matcher_indent}    {rl_var},",
+                    f"{matcher_indent}    rate_limit_backend,",
+                    f"{matcher_indent}    rate_limit_config,",
+                    f"{matcher_indent}    default_scope={default_rl_scope!r},",
+                    f"{matcher_indent}    render_mode={effective_mode!r},",
+                    f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
+                    f"{matcher_indent})",
+                ]
+            )
+            current_fn = rl_fn
+
+        if route_needs_outer_auth:
+            assert effective_auth is not None
+            auth_fn = f"_auth_route_{idx}"
+            matcher_lines.extend(
+                [
+                    f"{matcher_indent}{auth_fn} = wrap_route_handler_with_auth(",
+                    f"{matcher_indent}    {current_fn},",
+                    f"{matcher_indent}    {effective_auth.scopes!r},",
+                    f"{matcher_indent}    www_authenticate={effective_auth.www_authenticate!r},",
+                    f"{matcher_indent}    render_mode={effective_mode!r},",
+                    f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
+                    f"{matcher_indent})",
+                ]
+            )
+            current_fn = auth_fn
 
         if route_def.middlewares:
             mw_var = f"_ROUTE_MW_{idx}"
@@ -2581,6 +2849,28 @@ def render_compiled_app_source(
                 app_option_lines.append(f"    {expr},")
             app_option_lines.append(")")
             shetab_ctor_extra_args.append("middlewares=_DEFAULT_MIDDLEWARES")
+        if app_settings.csrf is not None:
+            c_cfg = app_settings.csrf
+            app_option_lines.extend(
+                [
+                    "_DEFAULT_CSRF = CSRFConfig(",
+                    f"    cookie_name={c_cfg.cookie_name!r},",
+                    f"    header_name={c_cfg.header_name!r},",
+                    f"    form_field={c_cfg.form_field!r},",
+                    f"    cookie_path={c_cfg.cookie_path!r},",
+                    f"    cookie_domain={c_cfg.cookie_domain!r},",
+                    f"    cookie_secure={c_cfg.cookie_secure!r},",
+                    f"    cookie_httponly={c_cfg.cookie_httponly!r},",
+                    f"    cookie_samesite={c_cfg.cookie_samesite!r},",
+                    f"    cookie_max_age={c_cfg.cookie_max_age!r},",
+                    f"    exempt_methods={c_cfg.exempt_methods!r},",
+                    f"    token_bytes={c_cfg.token_bytes!r},",
+                    ")",
+                ]
+            )
+            shetab_ctor_extra_args.append("csrf=_DEFAULT_CSRF")
+    if needs_standalone_csrf_default:
+        app_option_lines.append("_ROUTE_CSRF_DEFAULT = CSRFConfig()")
     if has_rendering_config:
         app_option_lines.append(
             f"_DEFAULT_RENDERING = RenderingConfig(default_mode={default_render_mode!r})"
@@ -2715,6 +3005,13 @@ def render_compiled_app_source(
 
     extra_kwargs_multiline = [f"        {arg}," for arg in shetab_ctor_extra_args]
 
+    default_cfg_kwargs: list[str] = []
+    if effective_require_auth:
+        default_cfg_kwargs.append("require_auth_by_default=True")
+    if effective_trusted_proxies:
+        default_cfg_kwargs.append(f"trusted_proxies={effective_trusted_proxies!r}")
+    resolved_cfg_default_expr = f"ShetabConfig({', '.join(default_cfg_kwargs)})"
+
     if not uses_matcher_builder:
         lines.extend(handler_lines)
         lines.append("matcher: RouteMatcher[_RouteHandler] = RouteMatcher()")
@@ -2774,8 +3071,19 @@ def render_compiled_app_source(
                 "    *,",
                 "    cache_config: CacheConfig | None = None,",
                 "    cache_backend: CacheBackend | None = None,",
+                "    rate_limit_config: RateLimitConfig | None = None,",
+                "    rate_limit_backend: RateLimitBackend | None = None,",
                 ") -> Shetab:",
                 '    """Instantiate a Shetab application backed by precompiled AOT handlers."""',
+                *(
+                    [
+                        "    resolved_config = (",
+                        f"        config if config is not None else {resolved_cfg_default_expr}",
+                        "    )",
+                    ]
+                    if default_cfg_kwargs
+                    else ["    resolved_config = config"]
+                ),
                 "    resolved_cache_config = (",
                 "        cache_config if cache_config is not None else CacheConfig()",
                 "    )",
@@ -2784,11 +3092,23 @@ def render_compiled_app_source(
                 "        if cache_backend is not None",
                 "        else create_cache_backend(resolved_cache_config)",
                 "    )",
+                "    resolved_rl_config = (",
+                "        rate_limit_config if rate_limit_config is not None else RateLimitConfig()",
+                "    )",
+                "    resolved_rl_backend = (",
+                "        rate_limit_backend",
+                "        if rate_limit_backend is not None",
+                "        else create_rate_limit_backend(",
+                "            resolved_rl_config, cache_backend=resolved_cache_backend",
+                "        )",
+                "    )",
                 "    compiled_app = Shetab(",
-                "        config=config,",
+                "        config=resolved_config,",
                 "        http_handler=_compiled_http_handler,",
                 "        cache=resolved_cache_config,",
                 "        cache_backend=resolved_cache_backend,",
+                "        rate_limit=resolved_rl_config,",
+                "        rate_limit_backend=resolved_rl_backend,",
                 *extra_kwargs_multiline,
                 "    )",
                 *(
@@ -2817,6 +3137,14 @@ def render_compiled_app_source(
         if has_cached_routes:
             matcher_params_list.extend(["cache_config: CacheConfig", "cache_backend: CacheBackend"])
             matcher_args_list.extend(["resolved_cache_config", "resolved_cache_backend"])
+        if has_rate_limited_routes:
+            matcher_params_list.extend(
+                [
+                    "rate_limit_config: RateLimitConfig",
+                    "rate_limit_backend: RateLimitBackend",
+                ]
+            )
+            matcher_args_list.extend(["resolved_rl_config", "resolved_rl_backend"])
         matcher_sig = ", ".join(matcher_params_list)
         matcher_call_args = ", ".join(matcher_args_list)
         lines.extend(
@@ -2837,14 +3165,13 @@ def render_compiled_app_source(
                 "    *,",
                 "    cache_config: CacheConfig | None = None,",
                 "    cache_backend: CacheBackend | None = None,",
+                "    rate_limit_config: RateLimitConfig | None = None,",
+                "    rate_limit_backend: RateLimitBackend | None = None,",
                 ") -> Shetab:",
                 '    """Instantiate a Shetab app backed by precompiled AOT handlers."""',
-                (
-                    "    resolved_config = config if config is not None else "
-                    "ShetabConfig(require_auth_by_default=True)"
-                    if effective_require_auth
-                    else "    resolved_config = config if config is not None else ShetabConfig()"
-                ),
+                "    resolved_config = (",
+                f"        config if config is not None else {resolved_cfg_default_expr}",
+                "    )",
                 "    resolved_cache_config = (",
                 "        cache_config if cache_config is not None else CacheConfig()",
                 "    )",
@@ -2853,6 +3180,16 @@ def render_compiled_app_source(
                 "        if cache_backend is not None",
                 "        else create_cache_backend(resolved_cache_config)",
                 "    )",
+                "    resolved_rl_config = (",
+                "        rate_limit_config if rate_limit_config is not None else RateLimitConfig()",
+                "    )",
+                "    resolved_rl_backend = (",
+                "        rate_limit_backend",
+                "        if rate_limit_backend is not None",
+                "        else create_rate_limit_backend(",
+                "            resolved_rl_config, cache_backend=resolved_cache_backend",
+                "        )",
+                "    )",
                 *(
                     [
                         "    container = DIContainer(",
@@ -2860,6 +3197,8 @@ def render_compiled_app_source(
                         "            resolved_config,",
                         "            resolved_cache_config,",
                         "            resolved_cache_backend,",
+                        "            resolved_rl_config,",
+                        "            resolved_rl_backend,",
                         "        )",
                         "    )",
                     ]
@@ -2920,6 +3259,8 @@ def render_compiled_app_source(
                 *(["        container=container,"] if has_di else []),
                 "        cache=resolved_cache_config,",
                 "        cache_backend=resolved_cache_backend,",
+                "        rate_limit=resolved_rl_config,",
+                "        rate_limit_backend=resolved_rl_backend,",
                 *extra_kwargs_multiline,
                 "    )",
                 *(
@@ -3056,6 +3397,16 @@ def render_manifest_json(
                     if route_def.server_cache is not None
                     else None
                 ),
+                "rate_limits": [
+                    {
+                        "requests": rl.requests,
+                        "window_seconds": rl.window_seconds,
+                        "key": rl.key if isinstance(rl.key, str) else "callable",
+                        "scope_name": rl.scope_name,
+                    }
+                    for rl in route_def.rate_limits
+                ],
+                "csrf": route_def.csrf_required,
                 "source_file": route_def.source_file,
             }
             for route_def in routes
