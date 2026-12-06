@@ -74,6 +74,30 @@ VERSION_NOTES: dict[str, tuple[str, ...]] = {
             "`shetabpy skills status|update`)."
         ),
     ),
+    "0.3": (
+        (
+            "Declarative annotations (`@Version`, `Query(alias=...)`, `include_in_schema`, "
+            "`responses`, `@Authorize`, `@Public`, `@UseMiddleware`, `@CacheControl`, "
+            "`@ResponseHeader`, `@Csrf`/`@CsrfExempt`, `@OnBoot`/`@OnShutdown`)."
+        ),
+        (
+            "Zero-code env scaling: `@Cache` (`SHETAB_CACHE_*`, optional `[redis]`), "
+            "`@RateLimit` (`SHETAB_RATE_LIMIT_*`, `Request.client_ip`), and streaming "
+            "`UploadedFile` + `StorageBackend` (`SHETAB_STORAGE_*`, `[s3]` for S3/R2/MinIO)."
+        ),
+        (
+            "Optional `[db]` `@Transactional` decorator wrapping `Inject[AsyncSession]` handlers "
+            "and `@Service` async methods."
+        ),
+        (
+            "Hardened ASGI/HTTP/validation/lifecycle/CLI error handling (`X-Request-ID`, "
+            "`FieldError` details, `Accept` JSON/HTML negotiation, `HEAD` body suppression)."
+        ),
+        (
+            "Unified multi-mode rendering (`render='json' | 'python' | 'template' | 'react' | "
+            "'ssg'`) with AOT templates, React SSR + Vite hydration, `/_shetab/image`, and SSG."
+        ),
+    ),
 }
 
 

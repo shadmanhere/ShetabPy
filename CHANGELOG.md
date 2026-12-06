@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-07
+
+### Added
+- **Declarative Routing & OpenAPI Annotations:** `@Version` / `version=`, `Query(alias=...)`, `include_in_schema=`, and `responses=` metadata propagated through AOT compilation and OpenAPI 3.1 schema generation.
+- **Route/Controller Security & Middleware:** `@Authorize`, `@Public`, `@UseMiddleware`, `middlewares=` / `auth=` options, and `require_auth_by_default` (`SHETAB_REQUIRE_AUTH_BY_DEFAULT`) with automatic OpenAPI 3.1 `components.securitySchemes`, per-operation security scopes, and `401`/`403` responses.
+- **Env-Switchable Caching & HTTP Response Headers:** `@Cache` with `SingleFlight` stampede coalescing and fail-open resilience, `CacheConfig` (`SHETAB_CACHE_*`) supporting `filesystem`, `memory`, `redis` (optional `[redis]` extra), `noop`, and custom factories, plus compile-time validated `@CacheControl` and stackable `@ResponseHeader`.
+- **Rate Limiting, Trusted Proxies & CSRF Protection:** `@RateLimit` with `RateLimitConfig` (`SHETAB_RATE_LIMIT_*`) and `429` headers, right-to-left `Request.client_ip` resolution with `ShetabConfig.trusted_proxies` (`SHETAB_TRUSTED_PROXIES`), and `CSRFConfig`, `csrf_cookie_middleware`, `@Csrf`, and `@CsrfExempt`.
+- **Streaming `multipart/form-data` Uploads & Storage:** `parse_multipart_stream`, `UploadedFile`, `MultipartFormData`, `File(...)`, and scalar `Form(alias=...)` binding, plus `StorageConfig` (`SHETAB_STORAGE_*`), `FilesystemStorageBackend`, `InMemoryStorageBackend`, lazy `S3StorageBackend` (optional `[s3]` extra for AWS S3, Cloudflare R2, and MinIO), and OpenAPI `multipart/form-data` + TypeScript `FormData` generation.
+- **Database Transactions & Lifecycle Hooks:** Optional `[db]` `@Transactional` decorator for async route handlers, controller methods, and `@Service` methods with compile-time `Inject[AsyncSession]` validation, plus `@OnBoot(order=...)` and `@OnShutdown(order=...)` with full AOT `.shetab/compiled_app.py` and `manifest.json` parity.
+- **Docs, Examples & Skills:** `examples/annotations_app.py`, `docs/annotations.md`, and updated v0.3 AI agent skills (`shetabpy skills update`).
+
+### Changed
+- **MIT License:** Relicensed ShetabPy from source-available (all rights reserved) to the MIT License ([LICENSE](LICENSE), PEP 639 `license = "MIT"` and `license-files = ["LICENSE"]` in `pyproject.toml`, and README MIT badge).
+
+### Fixed
+- **Hardened Error Handling:** Tracked `response_started` on ASGI `send`, added `X-Request-ID` correlation, rejected CR/LF and NUL bytes in headers/exceptions, sanitized image optimizer `502` responses, raised `ClientDisconnect` on mid-body disconnects, preserved field-level `FieldError` details (`400` on malformed JSON/UTF-8), suppressed `HEAD` error bodies, placed `security_headers` outermost over `cors_middleware`, added `Accept`-based JSON/HTML error negotiation and `WWW-Authenticate` on `401`, supported `(request, exc)` and status-code exception handlers, unwrapped `ExceptionGroup`s, added `CancelledError` startup rollback, and hardened `DevBuildWatcher`/CLI exit handling.
+
 ## [0.2.1] - 2026-12-05
 
 ### Added
