@@ -5,7 +5,7 @@
 Before Phase 1 implementation, the repository contained:
 
 - `README.md`: Architectural vision describing AOT-first processing, decorator-driven routing, compile-time dependency injection, dual execution models (Persistent Worker vs. Ephemeral/Cold-Start), deployment independence, and future React/TypeScript integration.
-- `LICENSE`: Source-available copyright notice by Desi Script (all rights reserved; inspection and evaluation only).
+- `LICENSE`: Initially a source-available copyright notice by Desi Script (subsequently switched to the MIT License).
 - `.gitignore`: Previously ignored only `temp/`.
 - **Source code & tooling:** None — greenfield repository with no `pyproject.toml`, Python package files, dependencies, or tests.
 

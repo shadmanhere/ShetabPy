@@ -1,5 +1,7 @@
 # ShetabPy
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **An AOT-first, async-first, strictly typed Python web framework built directly on raw ASGI 3.0.**
 
 ShetabPy is an open-source Python framework by Desi Script, inspired by the developer experience of [Shetab](https://www.desiscript.com/shetab) and the build-time augmentation philosophy of [Quarkus](https://quarkus.io/).
@@ -353,6 +355,12 @@ See [docs/architecture-assessment.md](docs/architecture-assessment.md) for archi
 - Incremental Static Regeneration (ISR) / on-demand SSG revalidation
 - WebSocket & Server-Sent Events routing primitives
 - Dedicated CGI / cloud-provider serverless wrapper packages
+
+---
+
+## License
+
+ShetabPy is licensed under the [MIT License](LICENSE).
 
 ---
 
