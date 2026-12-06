@@ -6,6 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
+from shetabpy.core.asgi import HTTPHandler
+
 HTTPMethod = Literal["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
 VALID_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
 
@@ -16,6 +18,9 @@ HTML_RENDER_MODES: frozenset[str] = frozenset({"python", "template", "react", "s
 ROUTE_META_ATTR = "__shetab_meta__"
 CONTROLLER_META_ATTR = "__shetab_controller_meta__"
 VERSION_META_ATTR = "__shetab_version_meta__"
+AUTH_META_ATTR = "__shetab_auth_meta__"
+PUBLIC_META_ATTR = "__shetab_public_meta__"
+MIDDLEWARE_META_ATTR = "__shetab_middleware_meta__"
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +28,26 @@ class VersionMetadata:
     """Immutable API version metadata attached by @Version onto a route or controller."""
 
     version: str
+
+
+@dataclass(frozen=True, slots=True)
+class AuthMetadata:
+    """Immutable authorization metadata attached by @Authorize onto a route or controller."""
+
+    scopes: tuple[str, ...] = ()
+    www_authenticate: str = "Bearer"
+
+
+@dataclass(frozen=True, slots=True)
+class PublicMetadata:
+    """Immutable marker attached by @Public to opt a route or controller out of auth."""
+
+
+@dataclass(frozen=True, slots=True)
+class MiddlewareMetadata:
+    """Immutable middleware metadata attached by @UseMiddleware onto a route or controller."""
+
+    middlewares: tuple[Callable[[HTTPHandler], HTTPHandler], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +77,7 @@ class RouteMetadata:
     version: str | None = None
     include_in_schema: bool | None = None
     responses: tuple[ResponseSpec, ...] = ()
+    middlewares: tuple[Callable[[HTTPHandler], HTTPHandler], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +89,7 @@ class ControllerMetadata:
     version: str | None = None
     include_in_schema: bool | None = None
     responses: tuple[ResponseSpec, ...] = ()
+    middlewares: tuple[Callable[[HTTPHandler], HTTPHandler], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,3 +143,6 @@ class RouteDefinition:
     version: str | None = None
     include_in_schema: bool = True
     responses: tuple[ResponseSpec, ...] = ()
+    auth: AuthMetadata | None = None
+    is_public: bool = False
+    middlewares: tuple[Callable[[HTTPHandler], HTTPHandler], ...] = ()

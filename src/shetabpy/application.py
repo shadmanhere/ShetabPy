@@ -181,14 +181,16 @@ class Shetab:
         templates: TemplateConfig | None = None,
         react: ReactConfig | None = None,
         images: ImageConfig | None = None,
+        require_auth_by_default: bool | None = None,
         auto_discover: bool = True,
     ) -> None:
-        if config is None:
-            resolved_config = ShetabConfig(debug=debug) if debug is not None else ShetabConfig()
-        elif debug is not None:
-            resolved_config = config.model_copy(update={"debug": debug})
-        else:
-            resolved_config = config
+        base_cfg = ShetabConfig() if config is None else config
+        updates: dict[str, bool] = {}
+        if debug is not None:
+            updates["debug"] = debug
+        if require_auth_by_default is not None:
+            updates["require_auth_by_default"] = require_auth_by_default
+        resolved_config = base_cfg.model_copy(update=updates) if updates else base_cfg
 
         self.config: ShetabConfig = resolved_config
         self.logger: logging.Logger = configure_logging(
@@ -374,6 +376,7 @@ class Shetab:
             render_registry=self._render_registry,
             static_mounts=self._static_mounts,
             images_config=self._images_config,
+            require_auth_by_default=self.config.require_auth_by_default,
         )
         self._compiled = compiled
         self._http_handler = compiled.http_handler
@@ -486,9 +489,7 @@ class Shetab:
                 "Cannot call add_service() when a custom http_handler was explicitly provided."
             )
         if self.lifecycle.state == "running":
-            raise LifecycleError(
-                "Cannot modify DI services while the application is running."
-            )
+            raise LifecycleError("Cannot modify DI services while the application is running.")
         self._services.append(service_cls)
         self._recompile_routes()
         self._pipeline = self._build_pipeline()
@@ -501,9 +502,7 @@ class Shetab:
                 "Cannot call add_provider() when a custom http_handler was explicitly provided."
             )
         if self.lifecycle.state == "running":
-            raise LifecycleError(
-                "Cannot modify DI providers while the application is running."
-            )
+            raise LifecycleError("Cannot modify DI providers while the application is running.")
         self._providers.append(provider_fn)
         self._recompile_routes()
         self._pipeline = self._build_pipeline()

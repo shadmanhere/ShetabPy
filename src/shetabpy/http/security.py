@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Protocol, cast
+from typing import Protocol, cast, overload
 
 from shetabpy.core.asgi import ASGIEvent, ASGIHeader, HTTPHandler, HTTPScope, Receive, Send
-from shetabpy.exceptions import ConfigurationError, HTTPException
+from shetabpy.core.metadata import (
+    AUTH_META_ATTR,
+    PUBLIC_META_ATTR,
+    AuthMetadata,
+    PublicMetadata,
+)
+from shetabpy.exceptions import ConfigurationError, HTTPException, RouteValidationError
 from shetabpy.http.headers import Headers, MutableHeaders
 from shetabpy.http.middleware import Middleware
 from shetabpy.http.request import Request
@@ -300,3 +306,155 @@ def auth_middleware(backend: AuthBackend) -> Middleware:
         return middleware
 
     return wrapper
+
+
+class AuthDecorator(Protocol):
+    """Protocol preserving the decorated route or controller's exact static type."""
+
+    def __call__[TTarget: Callable[..., object]](self, target: TTarget) -> TTarget: ...
+
+
+def _normalize_auth_scopes(scopes: Sequence[str]) -> tuple[str, ...]:
+    raw_scopes = cast("object", scopes)
+    if isinstance(raw_scopes, (str, bytes)) or not isinstance(raw_scopes, Sequence):
+        raise RouteValidationError(
+            f"Authorize scopes must be a sequence of strings, got {scopes!r}."
+        )
+    cleaned: list[str] = []
+    for item in cast("Sequence[object]", raw_scopes):
+        if not isinstance(item, str) or not item.strip():
+            raise RouteValidationError(
+                f"Invalid authorization scope {item!r}. Expected a non-empty string."
+            )
+        normalized = item.strip()
+        if normalized not in cleaned:
+            cleaned.append(normalized)
+    return tuple(cleaned)
+
+
+def _validate_www_authenticate(value: str) -> str:
+    raw_val = cast("object", value)
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        raise RouteValidationError("www_authenticate must be a non-empty string.")
+    if "\r" in raw_val or "\n" in raw_val or "\x00" in raw_val:
+        raise RouteValidationError("Invalid control character in www_authenticate.")
+    return raw_val.strip()
+
+
+@overload
+def Authorize[TTarget: Callable[..., object]](target: TTarget, /) -> TTarget: ...
+
+
+@overload
+def Authorize(
+    target_or_scopes: Sequence[str] | None = None,
+    /,
+    *,
+    scopes: Sequence[str] = (),
+    www_authenticate: str | None = None,
+) -> AuthDecorator: ...
+
+
+def Authorize(
+    target_or_scopes: Callable[..., object] | Sequence[str] | None = None,
+    /,
+    *,
+    scopes: Sequence[str] = (),
+    www_authenticate: str | None = None,
+) -> Callable[..., object] | AuthDecorator:
+    """Attach declarative AuthMetadata to a route handler or @Controller class."""
+    validated_www = (
+        _validate_www_authenticate(www_authenticate) if www_authenticate is not None else None
+    )
+    raw_arg = cast("object", target_or_scopes)
+
+    def _make_decorator(
+        resolved_scopes: tuple[str, ...],
+    ) -> AuthDecorator:
+        def decorator[TTarget: Callable[..., object]](target: TTarget) -> TTarget:
+            existing = get_auth_metadata(target)
+            merged_scopes = (
+                tuple(dict.fromkeys((*resolved_scopes, *existing.scopes)))
+                if existing is not None
+                else resolved_scopes
+            )
+            effective_www = (
+                validated_www
+                if validated_www is not None
+                else (existing.www_authenticate if existing is not None else "Bearer")
+            )
+            setattr(
+                target,
+                AUTH_META_ATTR,
+                AuthMetadata(scopes=merged_scopes, www_authenticate=effective_www),
+            )
+            return target
+
+        return decorator
+
+    if raw_arg is None:
+        return _make_decorator(_normalize_auth_scopes(scopes))
+    if isinstance(raw_arg, Sequence) and not isinstance(raw_arg, (str, bytes)):
+        if scopes:
+            raise RouteValidationError(
+                "Pass authorization scopes either positionally or via `scopes=`, not both."
+            )
+        return _make_decorator(_normalize_auth_scopes(cast("Sequence[str]", raw_arg)))
+    if callable(raw_arg):
+        if scopes:
+            raise RouteValidationError(
+                "Unexpected `scopes=` when @Authorize is applied directly without parentheses."
+            )
+        return _make_decorator(())(raw_arg)
+    raise RouteValidationError(
+        f"Invalid @Authorize argument {target_or_scopes!r}. "
+        "Expected a target callable/class or a sequence of scope strings."
+    )
+
+
+@overload
+def Public[TTarget: Callable[..., object]](target: TTarget, /) -> TTarget: ...
+
+
+@overload
+def Public(target: None = None, /) -> AuthDecorator: ...
+
+
+def Public(
+    target: Callable[..., object] | None = None,
+    /,
+) -> Callable[..., object] | AuthDecorator:
+    """Mark a route handler or @Controller class as explicitly public (no auth required)."""
+    meta = PublicMetadata()
+
+    def decorator[TTarget: Callable[..., object]](item: TTarget) -> TTarget:
+        setattr(item, PUBLIC_META_ATTR, meta)
+        return item
+
+    if target is not None:
+        return decorator(target)
+    return decorator
+
+
+def get_auth_metadata(obj: object) -> AuthMetadata | None:
+    """Return attached AuthMetadata from *obj*, or None."""
+    raw = getattr(obj, AUTH_META_ATTR, None)
+    return raw if isinstance(raw, AuthMetadata) else None
+
+
+def is_public_target(obj: object) -> bool:
+    """Return True if *obj* was decorated with @Public."""
+    return isinstance(getattr(obj, PUBLIC_META_ATTR, None), PublicMetadata)
+
+
+def merge_auth_metadata(
+    parent: AuthMetadata | None,
+    child: AuthMetadata | None,
+) -> AuthMetadata | None:
+    """Merge controller/router auth metadata with route auth metadata."""
+    if parent is None:
+        return child
+    if child is None:
+        return parent
+    merged_scopes = tuple(dict.fromkeys((*parent.scopes, *child.scopes)))
+    return AuthMetadata(scopes=merged_scopes, www_authenticate=child.www_authenticate)

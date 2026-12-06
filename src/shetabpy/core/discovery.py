@@ -44,6 +44,9 @@ _SHETAB_DECORATOR_NAMES: frozenset[str] = frozenset(
         "Controller",
         "Router",
         "Version",
+        "Authorize",
+        "Public",
+        "UseMiddleware",
         "Service",
         "Provider",
     }
@@ -75,6 +78,7 @@ class AppBuildSettings:
     templates: TemplateConfig | None = None
     react: ReactConfig | None = None
     images: ImageConfig | None = None
+    require_auth_by_default: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +177,8 @@ def _extract_app_settings(
     react_cfg = react_raw if isinstance(react_raw, ReactConfig) else None
     images_raw = getattr(app_obj, "images_config", None)
     images_cfg = images_raw if isinstance(images_raw, ImageConfig) else None
+    require_auth_raw = getattr(cfg_obj, "require_auth_by_default", False)
+    require_auth_default = require_auth_raw if isinstance(require_auth_raw, bool) else False
     return AppBuildSettings(
         cors=cors,
         security_headers=security_headers,
@@ -184,6 +190,7 @@ def _extract_app_settings(
         templates=templates_cfg,
         react=react_cfg,
         images=images_cfg,
+        require_auth_by_default=require_auth_default,
     )
 
 

@@ -7,7 +7,13 @@ from shetabpy.http.headers import (
     format_set_cookie,
     parse_cookies,
 )
-from shetabpy.http.middleware import Middleware, build_middleware_chain
+from shetabpy.http.middleware import (
+    Middleware,
+    MiddlewareDecorator,
+    UseMiddleware,
+    build_middleware_chain,
+    get_middleware_metadata,
+)
 from shetabpy.http.params import Cookie, Form, Header, Query
 from shetabpy.http.request import Request
 from shetabpy.http.response import (
@@ -20,20 +26,27 @@ from shetabpy.http.response import (
 )
 from shetabpy.http.security import (
     AuthBackend,
+    AuthDecorator,
     AuthIdentity,
+    Authorize,
     CORSConfig,
+    Public,
     SecurityHeadersConfig,
     auth_middleware,
     body_size_limit_middleware,
     cors_middleware,
     get_auth_identity,
+    get_auth_metadata,
+    is_public_target,
     require_auth,
     security_headers_middleware,
 )
 
 __all__ = [
     "AuthBackend",
+    "AuthDecorator",
     "AuthIdentity",
+    "Authorize",
     "CORSConfig",
     "Cookie",
     "Form",
@@ -42,8 +55,10 @@ __all__ = [
     "Headers",
     "JSONResponse",
     "Middleware",
+    "MiddlewareDecorator",
     "MutableHeaders",
     "PlainTextResponse",
+    "Public",
     "Query",
     "RedirectResponse",
     "Request",
@@ -51,12 +66,16 @@ __all__ = [
     "SameSite",
     "SecurityHeadersConfig",
     "StreamingResponse",
+    "UseMiddleware",
     "auth_middleware",
     "body_size_limit_middleware",
     "build_middleware_chain",
     "cors_middleware",
     "format_set_cookie",
     "get_auth_identity",
+    "get_auth_metadata",
+    "get_middleware_metadata",
+    "is_public_target",
     "parse_cookies",
     "require_auth",
     "security_headers_middleware",

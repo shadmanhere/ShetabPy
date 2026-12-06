@@ -81,7 +81,7 @@ src/shetabpy/
 | `Query(alias=...)` | `Annotated` marker | Optional query alias/validation marker (preserves default scalar inference) |
 | `@Authorize(scopes=...)` | Decorator (class/fn) | Declarative auth & scope enforcement + automatic OpenAPI security docs |
 | `@Public` | Decorator (class/fn) | Explicit auth opt-out under `@Controller` `@Authorize` or default-deny auth |
-| `@Middleware(...)` | Decorator (class/fn) | Route/controller-scoped ASGI middleware composed once at build time |
+| `@UseMiddleware(...)` / `middlewares=` | Decorator (class/fn) & kwarg | Route/controller-scoped ASGI middleware composed once at build time (preserves `Middleware` type alias) |
 | `@Cache(...)` | Decorator (route/service) | Env-switchable server-side caching (`filesystem` -> `redis`/custom) with stampede protection |
 | `CacheConfig` / `CacheBackend` | Config & Protocol | `SHETAB_CACHE_*` settings & pluggable backend interface (`Inject[CacheBackend]`) |
 | `@CacheControl(...)` | Decorator (fn) | Validated RFC 9111 `Cache-Control` directives pre-encoded at compile time |
@@ -117,20 +117,20 @@ src/shetabpy/
 
 ---
 
-### Phase 2 — Declarative Auth (`@Authorize`, `@Public`) & Route/Controller `@Middleware`
+### Phase 2 — Declarative Auth (`@Authorize`, `@Public`) & Route/Controller `@UseMiddleware` *(Completed)*
 
 **Goal:** Eliminate boilerplate `require_auth()` calls and enable per-controller/per-route ASGI middleware pre-baked at compile time.
 
-- [ ] **Auth Metadata & Precedence (`src/shetabpy/http/security.py`, `src/shetabpy/core/metadata.py`, `src/shetabpy/routing/registry.py`):**
-  - Add `@Authorize(scopes: Sequence[str] = (), *, www_authenticate: str = "Bearer")` and `@Public` metadata-only decorators usable on both `@Controller` classes and route handlers (plus optional `require_auth_by_default: bool = False` on `Shetab` / `ShetabConfig`).
+- [x] **Auth Metadata & Precedence (`src/shetabpy/http/security.py`, `src/shetabpy/core/metadata.py`, `src/shetabpy/routing/registry.py`):**
+  - Add `@Authorize(scopes: Sequence[str] = (), *, www_authenticate: str | None = None)` and `@Public` metadata-only decorators usable on both `@Controller` classes and route handlers (plus optional `require_auth_by_default: bool = False` on `Shetab` / `ShetabConfig`).
   - Enforce deterministic precedence: applying both `@Authorize` and `@Public` on the exact same symbol raises `RouteValidationError`; method-level `@Public` overrides controller-level `@Authorize` and app-level default-deny; method-level `@Authorize` merges scopes with controller-level `@Authorize`.
-- [ ] **Route/Controller `@Middleware` (`src/shetabpy/http/middleware.py`, `src/shetabpy/routing/decorators.py`, `src/shetabpy/routing/router.py`):**
-  - Add `@Middleware(*middlewares: Middleware)` usable on `@Controller` classes and route handlers, plus router-level middleware support.
+- [x] **Route/Controller `@UseMiddleware` (`src/shetabpy/http/middleware.py`, `src/shetabpy/routing/decorators.py`, `src/shetabpy/routing/router.py`):**
+  - Add `@UseMiddleware(*middlewares: Middleware)` (preserving existing `Middleware` type alias) and `middlewares=` kwargs usable on `@Controller` classes and route handlers, plus router-level `middlewares=` / `auth=` / `public=` support.
   - Pre-compose the middleware chain once at build time (`app -> router -> controller -> route -> handler`) with zero per-request chain reconstruction.
-- [ ] **Compiler & OpenAPI Integration (`src/shetabpy/core/compiler.py`, `src/shetabpy/typescript/schemas.py`):**
+- [x] **Compiler & OpenAPI Integration (`src/shetabpy/core/compiler.py`, `src/shetabpy/typescript/schemas.py`):**
   - Bake auth enforcement and middleware wrapping directly into both `compile_registry` and generated `.shetab/compiled_app.py` (including HTML error page compatibility on `401`/`403` for HTML render modes).
   - Auto-generate OpenAPI 3.1 `components.securitySchemes` and per-operation `security` requirements from `@Authorize` (omitting security on `@Public` routes).
-- [ ] **Tests:** Precedence & conflict tests, scope merging, `401`/`403` JSON vs. HTML error pages, middleware execution ordering, AOT `.shetab/compiled_app.py` parity, and OpenAPI security schema verification.
+- [x] **Tests:** Precedence & conflict tests, scope merging, `401`/`403` JSON vs. HTML error pages, middleware execution ordering, AOT `.shetab/compiled_app.py` parity, and OpenAPI security schema verification.
 
 ---
 

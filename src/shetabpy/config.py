@@ -32,6 +32,7 @@ class ShetabConfig(BaseSettings):
     log_level: LogLevel = "INFO"
     log_format: LogFormat = "text"
     max_request_body_bytes: int = Field(default=1_048_576, ge=1)
+    require_auth_by_default: bool = False
 
     @property
     def is_production(self) -> bool:

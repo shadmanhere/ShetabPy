@@ -20,6 +20,7 @@ from shetabpy.core.metadata import (
     VersionMetadata,
 )
 from shetabpy.exceptions import RouteValidationError
+from shetabpy.http.middleware import Middleware
 
 _VERSION_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -175,6 +176,15 @@ def _validate_render_mode(render: str | None) -> RenderMode | None:
     return cast("RenderMode", normalized)
 
 
+def _validate_middlewares(middlewares: Sequence[Middleware]) -> tuple[Middleware, ...]:
+    if not middlewares:
+        return ()
+    for mw in middlewares:
+        if not callable(mw):
+            raise RouteValidationError(f"Middleware {mw!r} is not callable.")
+    return tuple(middlewares)
+
+
 def route(
     method: str,
     path: str,
@@ -190,12 +200,14 @@ def route(
     version: str | int | None = None,
     include_in_schema: bool | None = None,
     responses: ResponsesInput = None,
+    middlewares: Sequence[Middleware] = (),
 ) -> RouteDecorator:
     """Attach immutable RouteMetadata to a handler function without mutating global state."""
     validated_method = _validate_http_method(method)
     validated_render = _validate_render_mode(render)
     normalized_version = normalize_api_version(version)
     normalized_responses = normalize_responses(responses)
+    validated_middlewares = _validate_middlewares(middlewares)
     if static_paths is not None and validated_render != "ssg":
         raise RouteValidationError("static_paths can only be specified when render='ssg'.")
     if static_paths is not None and validated_method != "GET":
@@ -220,6 +232,7 @@ def route(
         version=normalized_version,
         include_in_schema=include_in_schema,
         responses=normalized_responses,
+        middlewares=validated_middlewares,
     )
 
     def decorator[TFunc: Callable[..., object]](func: TFunc) -> TFunc:
@@ -244,6 +257,7 @@ def GET(
     version: str | int | None = None,
     include_in_schema: bool | None = None,
     responses: ResponsesInput = None,
+    middlewares: Sequence[Middleware] = (),
 ) -> RouteDecorator:
     """Declare an HTTP GET route."""
     return route(
@@ -260,6 +274,7 @@ def GET(
         version=version,
         include_in_schema=include_in_schema,
         responses=responses,
+        middlewares=middlewares,
     )
 
 
@@ -276,6 +291,7 @@ def HEAD(
     version: str | int | None = None,
     include_in_schema: bool | None = None,
     responses: ResponsesInput = None,
+    middlewares: Sequence[Middleware] = (),
 ) -> RouteDecorator:
     """Declare an HTTP HEAD route."""
     return route(
@@ -291,6 +307,7 @@ def HEAD(
         version=version,
         include_in_schema=include_in_schema,
         responses=responses,
+        middlewares=middlewares,
     )
 
 
@@ -307,6 +324,7 @@ def POST(
     version: str | int | None = None,
     include_in_schema: bool | None = None,
     responses: ResponsesInput = None,
+    middlewares: Sequence[Middleware] = (),
 ) -> RouteDecorator:
     """Declare an HTTP POST route."""
     return route(
@@ -322,6 +340,7 @@ def POST(
         version=version,
         include_in_schema=include_in_schema,
         responses=responses,
+        middlewares=middlewares,
     )
 
 
@@ -338,6 +357,7 @@ def PUT(
     version: str | int | None = None,
     include_in_schema: bool | None = None,
     responses: ResponsesInput = None,
+    middlewares: Sequence[Middleware] = (),
 ) -> RouteDecorator:
     """Declare an HTTP PUT route."""
     return route(
@@ -353,6 +373,7 @@ def PUT(
         version=version,
         include_in_schema=include_in_schema,
         responses=responses,
+        middlewares=middlewares,
     )
 
 
@@ -369,6 +390,7 @@ def PATCH(
     version: str | int | None = None,
     include_in_schema: bool | None = None,
     responses: ResponsesInput = None,
+    middlewares: Sequence[Middleware] = (),
 ) -> RouteDecorator:
     """Declare an HTTP PATCH route."""
     return route(
@@ -384,6 +406,7 @@ def PATCH(
         version=version,
         include_in_schema=include_in_schema,
         responses=responses,
+        middlewares=middlewares,
     )
 
 
@@ -400,6 +423,7 @@ def DELETE(
     version: str | int | None = None,
     include_in_schema: bool | None = None,
     responses: ResponsesInput = None,
+    middlewares: Sequence[Middleware] = (),
 ) -> RouteDecorator:
     """Declare an HTTP DELETE route."""
     return route(
@@ -415,6 +439,7 @@ def DELETE(
         version=version,
         include_in_schema=include_in_schema,
         responses=responses,
+        middlewares=middlewares,
     )
 
 
@@ -425,6 +450,7 @@ def Controller(
     version: str | int | None = None,
     include_in_schema: bool | None = None,
     responses: ResponsesInput = None,
+    middlewares: Sequence[Middleware] = (),
 ) -> ControllerDecorator:
     """Attach immutable ControllerMetadata to a class without mutating global state."""
     meta = ControllerMetadata(
@@ -433,6 +459,7 @@ def Controller(
         version=normalize_api_version(version),
         include_in_schema=include_in_schema,
         responses=normalize_responses(responses),
+        middlewares=_validate_middlewares(middlewares),
     )
 
     def decorator[TCls: type[object]](cls: TCls) -> TCls:

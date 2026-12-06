@@ -10,7 +10,12 @@ from typing import Annotated, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel, TypeAdapter
 
-from shetabpy.core.metadata import HTML_RENDER_MODES, ParamSpec, RouteDefinition
+from shetabpy.core.metadata import (
+    HTML_RENDER_MODES,
+    AuthMetadata,
+    ParamSpec,
+    RouteDefinition,
+)
 from shetabpy.exceptions import ErrorResponse
 from shetabpy.http.response import HTMLResponse, Response
 from shetabpy.rendering.html import SafeHTML
@@ -120,16 +125,30 @@ def _unique_operation_id(route_def: RouteDefinition, seen_ids: set[str]) -> str:
     return candidate
 
 
+def _security_scheme_for_auth(
+    auth: AuthMetadata,
+) -> tuple[str, dict[str, object]]:
+    scheme_token = auth.www_authenticate.split()[0].lower() if auth.www_authenticate else "bearer"
+    if scheme_token == "bearer":
+        return ("bearerAuth", {"type": "http", "scheme": "bearer"})
+    if scheme_token == "basic":
+        return ("basicAuth", {"type": "http", "scheme": "basic"})
+    slug = "".join(ch if ch.isalnum() else "_" for ch in scheme_token).strip("_") or "custom"
+    return (f"{slug}Auth", {"type": "http", "scheme": scheme_token})
+
+
 def generate_openapi_schema(
     registry: RouteRegistry,
     *,
     title: str = "ShetabPy API",
     version: str = "0.1.0",
+    require_auth_by_default: bool = False,
 ) -> dict[str, object]:
     """Generate a deterministic OpenAPI 3.1.0 specification dictionary."""
     routes = registry.freeze()
     paths: dict[str, dict[str, object]] = {}
     components_schemas: dict[str, dict[str, object]] = {}
+    security_schemes: dict[str, dict[str, object]] = {}
     seen_op_ids: set[str] = set()
     needs_error_schema = False
 
@@ -245,6 +264,36 @@ def generate_openapi_schema(
                 },
             }
 
+        effective_auth = (
+            route_def.auth
+            if route_def.auth is not None
+            else (AuthMetadata() if require_auth_by_default and not route_def.is_public else None)
+        )
+        if effective_auth is not None:
+            scheme_name, scheme_def = _security_scheme_for_auth(effective_auth)
+            security_schemes.setdefault(scheme_name, scheme_def)
+            operation["security"] = [{scheme_name: list(effective_auth.scopes)}]
+            if status_key != "401" and "401" not in responses:
+                needs_error_schema = True
+                responses["401"] = {
+                    "description": "Unauthorized",
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/ErrorResponse"},
+                        },
+                    },
+                }
+            if effective_auth.scopes and status_key != "403" and "403" not in responses:
+                needs_error_schema = True
+                responses["403"] = {
+                    "description": "Forbidden",
+                    "content": {
+                        "application/json": {
+                            "schema": {"$ref": "#/components/schemas/ErrorResponse"},
+                        },
+                    },
+                }
+
         for resp_spec in route_def.responses:
             spec_key = str(resp_spec.status_code)
             if resp_spec.description is not None:
@@ -307,12 +356,17 @@ def generate_openapi_schema(
         },
         "paths": paths,
     }
-    if components_schemas:
-        document["components"] = {
-            "schemas": {
+    if components_schemas or security_schemes:
+        components_obj: dict[str, object] = {}
+        if components_schemas:
+            components_obj["schemas"] = {
                 name: components_schemas[name] for name in sorted(components_schemas.keys())
             }
-        }
+        if security_schemes:
+            components_obj["securitySchemes"] = {
+                name: security_schemes[name] for name in sorted(security_schemes.keys())
+            }
+        document["components"] = components_obj
     return document
 
 
@@ -321,7 +375,13 @@ def render_openapi_json(
     *,
     title: str = "ShetabPy API",
     version: str = "0.1.0",
+    require_auth_by_default: bool = False,
 ) -> str:
     """Render deterministic pretty-printed OpenAPI 3.1.0 JSON."""
-    schema = generate_openapi_schema(registry, title=title, version=version)
+    schema = generate_openapi_schema(
+        registry,
+        title=title,
+        version=version,
+        require_auth_by_default=require_auth_by_default,
+    )
     return json.dumps(schema, indent=2) + "\n"

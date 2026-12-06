@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from types import NoneType, UnionType
@@ -35,6 +36,7 @@ from shetabpy.core.discovery import (
 )
 from shetabpy.core.metadata import (
     HTML_RENDER_MODES,
+    AuthMetadata,
     ParamSpec,
     RenderMode,
     RouteDefinition,
@@ -52,8 +54,10 @@ from shetabpy.exceptions import (
     validation_http_exception,
 )
 from shetabpy.http.headers import Headers, parse_cookies
+from shetabpy.http.middleware import Middleware, build_middleware_chain, get_middleware_metadata
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
+from shetabpy.http.security import require_auth
 from shetabpy.rendering.html import SafeHTML, dispatch_python_html_result
 from shetabpy.rendering.images import (
     ImageConfig,
@@ -85,6 +89,7 @@ from shetabpy.rendering.templates.compiler import (
 )
 from shetabpy.rendering.templates.engine import TemplateConfig
 from shetabpy.rendering.types import RenderEngine, RenderResult
+from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.matching import RouteMatcher
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
@@ -96,6 +101,75 @@ _FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "f", "no", "n", "off"})
 _EMPTY_PATH_PARAMS: dict[str, str] = {}
 
 _CompiledDispatchFn = Callable[[HTTPScope, Receive, Send, dict[str, str]], Awaitable[None]]
+
+_current_route_path_params: ContextVar[dict[str, str] | None] = ContextVar(
+    "shetab_route_path_params",
+    default=None,
+)
+
+
+def wrap_route_handler_with_middlewares(
+    route_handler: _CompiledDispatchFn,
+    middlewares: Sequence[Middleware],
+    *,
+    render_mode: RenderMode | None = None,
+    set_render_mode: bool = False,
+) -> _CompiledDispatchFn:
+    """Pre-compose route/controller ASGI middlewares once at compile time."""
+    if not middlewares:
+        return route_handler
+
+    async def _inner_asgi(scope: HTTPScope, receive: Receive, send: Send) -> None:
+        params = _current_route_path_params.get()
+        await route_handler(scope, receive, send, params if params is not None else {})
+
+    wrapped_asgi = build_middleware_chain(_inner_asgi, middlewares)
+
+    async def _dispatched(
+        scope: HTTPScope,
+        receive: Receive,
+        send: Send,
+        path_params: dict[str, str],
+    ) -> None:
+        if set_render_mode:
+            set_active_render_mode(render_mode)
+        token = _current_route_path_params.set(path_params)
+        try:
+            await wrapped_asgi(scope, receive, send)
+        finally:
+            _current_route_path_params.reset(token)
+
+    return _dispatched
+
+
+def resolve_route_middlewares_from_targets(
+    target: Callable[..., object],
+    *,
+    is_controller: bool = False,
+    method_name: str | None = None,
+    route_method: str | None = None,
+    route_path: str | None = None,
+) -> tuple[Middleware, ...]:
+    """Resolve compile-time route/controller middlewares from imported targets."""
+    resolved: list[Middleware] = []
+    raw_handler = target
+    if is_controller:
+        resolved.extend(get_middleware_metadata(target))
+        ctrl_meta = get_controller_metadata(target)
+        if ctrl_meta is not None:
+            resolved.extend(ctrl_meta.middlewares)
+        if method_name is not None:
+            raw_handler = cast("Callable[..., object]", target.__dict__[method_name])
+    resolved.extend(get_middleware_metadata(raw_handler))
+    metas = get_route_metadata(raw_handler)
+    if route_method is not None and route_path is not None:
+        for meta in metas:
+            if meta.method == route_method and meta.path == route_path:
+                resolved.extend(meta.middlewares)
+                break
+    elif metas:
+        resolved.extend(metas[0].middlewares)
+    return tuple(resolved)
 
 
 def coerce_bool(raw: str, param_name: str, *, location: str = "param") -> bool:
@@ -462,6 +536,7 @@ def _build_specialized_route_handler(
     container: DIContainer | None = None,
     max_body_bytes: int,
     render_registry: RenderRegistry | None = None,
+    require_auth_by_default: bool = False,
 ) -> _CompiledDispatchFn:
     has_route_di = bool(route_def.di_params)
     has_ctrl_di = bool(route_def.controller_di_params)
@@ -490,6 +565,11 @@ def _build_specialized_route_handler(
         )
     needs_render_mode_ctx = (effective_mode in HTML_RENDER_MODES) or (
         effective_mode == "json" and default_render_mode in HTML_RENDER_MODES
+    )
+    effective_auth = (
+        route_def.auth
+        if route_def.auth is not None
+        else (AuthMetadata() if require_auth_by_default and not route_def.is_public else None)
     )
 
     static_controller_instance = (
@@ -588,6 +668,11 @@ def _build_specialized_route_handler(
             del path_params
             if needs_render_mode_ctx:
                 set_active_render_mode(effective_mode)
+            if effective_auth is not None:
+                require_auth(
+                    effective_auth.scopes,
+                    www_authenticate=effective_auth.www_authenticate,
+                )
             if is_async:
                 result = await cast("Awaitable[object]", raw_callable())
             else:
@@ -601,7 +686,16 @@ def _build_specialized_route_handler(
                 return
             await _send_result(result, scope, receive, send)
 
-        return _dispatch_no_params
+        return (
+            wrap_route_handler_with_middlewares(
+                _dispatch_no_params,
+                route_def.middlewares,
+                render_mode=effective_mode,
+                set_render_mode=needs_render_mode_ctx,
+            )
+            if route_def.middlewares
+            else _dispatch_no_params
+        )
 
     all_app_scoped_di = (
         container is not None
@@ -774,6 +868,11 @@ def _build_specialized_route_handler(
     ) -> None:
         if needs_render_mode_ctx:
             set_active_render_mode(effective_mode)
+        if effective_auth is not None:
+            require_auth(
+                effective_auth.scopes,
+                www_authenticate=effective_auth.www_authenticate,
+            )
         kwargs = await _extract_http_kwargs(scope, receive, path_params) if has_http_params else {}
 
         if not needs_di:
@@ -852,7 +951,16 @@ def _build_specialized_route_handler(
 
         await send_json_bytes(send, status_code, encoded_fallback)
 
-    return _dispatch
+    return (
+        wrap_route_handler_with_middlewares(
+            _dispatch,
+            route_def.middlewares,
+            render_mode=effective_mode,
+            set_render_mode=needs_render_mode_ctx,
+        )
+        if route_def.middlewares
+        else _dispatch
+    )
 
 
 def suppress_body_send(send: Send) -> Send:
@@ -876,6 +984,7 @@ def compile_registry(
     render_registry: RenderRegistry | None = None,
     static_mounts: Sequence[StaticMount] = (),
     images_config: ImageConfig | None = None,
+    require_auth_by_default: bool = False,
 ) -> CompiledApplication:
     """Compile a frozen RouteRegistry into an O(1)+trie ASGI HTTPHandler."""
     registry.freeze()
@@ -885,6 +994,7 @@ def compile_registry(
             container=container,
             max_body_bytes=max_body_bytes,
             render_registry=render_registry,
+            require_auth_by_default=require_auth_by_default,
         )
     )
     image_responder = ImageOptimizerResponder(images_config) if images_config is not None else None
@@ -1210,6 +1320,52 @@ def render_compiled_app_source(
     has_cors = app_settings is not None and app_settings.cors is not None
     has_sec_headers = app_settings is not None and app_settings.security_headers is not None
     has_middlewares = app_settings is not None and bool(app_settings.middlewares)
+    effective_require_auth = (
+        app_settings.require_auth_by_default if app_settings is not None else False
+    )
+    effective_auths: list[AuthMetadata | None] = [
+        route_def.auth
+        if route_def.auth is not None
+        else (AuthMetadata() if effective_require_auth and not route_def.is_public else None)
+        for route_def in routes
+    ]
+    has_route_auth = any(
+        effective_auths[idx] is not None
+        and not (
+            effective_modes[idx] == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes
+        )
+        for idx, route_def in enumerate(routes)
+    )
+    has_route_middlewares = any(
+        bool(route_def.middlewares)
+        and not (
+            effective_modes[idx] == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes
+        )
+        for idx, route_def in enumerate(routes)
+    )
+    needs_resolve_route_mw_helper = False
+    for idx, route_def in enumerate(routes):
+        if not route_def.middlewares or (
+            effective_modes[idx] == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes
+        ):
+            continue
+        is_router = (
+            route_def.router_module is not None
+            and route_def.router_name is not None
+            and route_def.router_entry_index is not None
+        )
+        if is_router:
+            continue
+        all_top_level = all(
+            isinstance(getattr(mw, "__module__", None), str)
+            and isinstance(getattr(mw, "__qualname__", None), str)
+            and "<locals>" not in str(getattr(mw, "__qualname__", ""))
+            and "." not in str(getattr(mw, "__qualname__", ""))
+            for mw in route_def.middlewares
+        )
+        if not all_top_level:
+            needs_resolve_route_mw_helper = True
+            break
 
     has_react_routes = any(mode == "react" for mode in effective_modes)
     has_runtime_react = has_react_routes or (
@@ -1350,7 +1506,9 @@ def render_compiled_app_source(
         "    parse_header_map,",
         "    parse_query_params,",
         "    read_request_body,",
+        *(["    resolve_route_middlewares_from_targets,"] if needs_resolve_route_mw_helper else []),
         "    suppress_body_send,",
+        *(["    wrap_route_handler_with_middlewares,"] if has_route_middlewares else []),
         ")",
         "from shetabpy.http.request import Request",
         "from shetabpy.http.response import Response",
@@ -1393,14 +1551,16 @@ def render_compiled_app_source(
     if has_dynamic_ssg_routes:
         lines.append("from shetabpy.rendering.react.ssg import DynamicSSGEngine")
         lines.append("from shetabpy.rendering.registry import RenderRegistry")
-    if has_middlewares:
+    if has_middlewares or has_route_middlewares:
         lines.append("from shetabpy.http.middleware import Middleware")
-    if has_cors or has_sec_headers:
+    if has_cors or has_sec_headers or has_route_auth:
         sec_imports: list[str] = []
         if has_cors:
             sec_imports.append("CORSConfig")
         if has_sec_headers:
             sec_imports.append("SecurityHeadersConfig")
+        if has_route_auth:
+            sec_imports.append("require_auth")
         lines.append(f"from shetabpy.http.security import {', '.join(sec_imports)}")
     if has_di:
         lines.append("from shetabpy.di import UNSET, DIContainer, DependencyGraph")
@@ -1455,6 +1615,7 @@ def render_compiled_app_source(
 
     for idx, route_def in enumerate(routes):
         effective_mode = effective_modes[idx]
+        effective_auth = effective_auths[idx]
         if effective_mode == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes:
             continue
         file_route_marker = get_file_route_marker(route_def.handler)
@@ -1471,6 +1632,15 @@ def render_compiled_app_source(
                     f"{inner_indent}path_params: dict[str, str],",
                     f"{outer_indent}) -> None:",
                     f"{inner_indent}set_active_render_mode('react')",
+                    *(
+                        [
+                            f"{inner_indent}require_auth("
+                            f"{effective_auth.scopes!r}, "
+                            f"www_authenticate={effective_auth.www_authenticate!r})"
+                        ]
+                        if effective_auth is not None
+                        else []
+                    ),
                     f"{inner_indent}_req = Request(scope, receive, path_params=path_params)",
                     (
                         f"{inner_indent}await _REACT_RENDERER.render("
@@ -1580,6 +1750,12 @@ def render_compiled_app_source(
         )
         if route_sets_render_ctx:
             handler_lines.append(f"{indent}set_active_render_mode({effective_mode!r})")
+        if effective_auth is not None:
+            handler_lines.append(
+                f"{indent}require_auth("
+                f"{effective_auth.scopes!r}, "
+                f"www_authenticate={effective_auth.www_authenticate!r})"
+            )
 
         call_args: list[str] = []
         for p_spec in route_def.path_params:
@@ -1913,10 +2089,66 @@ def render_compiled_app_source(
                     ]
                 )
 
-        matcher_lines.append(
-            f"{'    ' if has_di else ''}matcher.add("
-            f"{route_def.method!r}, {route_def.normalized_path!r}, {fn_name})"
-        )
+        if route_def.middlewares:
+            mw_var = f"_ROUTE_MW_{idx}"
+            if (
+                route_def.router_module is not None
+                and route_def.router_name is not None
+                and route_def.router_entry_index is not None
+            ):
+                router_mw_alias = imports.add(route_def.router_module, route_def.router_name)
+                adapter_lines.append(
+                    f"{mw_var}: tuple[Middleware, ...] = "
+                    f"{router_mw_alias}.entry_middlewares({route_def.router_entry_index})"
+                )
+            elif all(
+                isinstance(getattr(mw, "__module__", None), str)
+                and isinstance(getattr(mw, "__qualname__", None), str)
+                and "<locals>" not in str(getattr(mw, "__qualname__", ""))
+                and "." not in str(getattr(mw, "__qualname__", ""))
+                for mw in route_def.middlewares
+            ):
+                mw_syms = [
+                    imports.add(
+                        mw.__module__,
+                        mw.__qualname__,
+                    )
+                    for mw in route_def.middlewares
+                ]
+                adapter_lines.append(f"{mw_var}: tuple[Middleware, ...] = ({', '.join(mw_syms)},)")
+            elif route_def.controller_cls is not None:
+                adapter_lines.append(
+                    f"{mw_var}: tuple[Middleware, ...] = resolve_route_middlewares_from_targets("
+                    f"{handler_alias}, is_controller=True, "
+                    f"method_name={route_def.handler.__name__!r}, "
+                    f"route_method={route_def.method!r}, route_path={route_def.path!r})"
+                )
+            else:
+                adapter_lines.append(
+                    f"{mw_var}: tuple[Middleware, ...] = resolve_route_middlewares_from_targets("
+                    f"{handler_alias}, "
+                    f"route_method={route_def.method!r}, route_path={route_def.path!r})"
+                )
+
+            matcher_indent = "    " if has_di else ""
+            wrapped_fn = f"_wrapped_route_{idx}"
+            matcher_lines.extend(
+                [
+                    f"{matcher_indent}{wrapped_fn} = wrap_route_handler_with_middlewares(",
+                    f"{matcher_indent}    {fn_name},",
+                    f"{matcher_indent}    {mw_var},",
+                    f"{matcher_indent}    render_mode={effective_mode!r},",
+                    f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
+                    f"{matcher_indent})",
+                    f"{matcher_indent}matcher.add("
+                    f"{route_def.method!r}, {route_def.normalized_path!r}, {wrapped_fn})",
+                ]
+            )
+        else:
+            matcher_lines.append(
+                f"{'    ' if has_di else ''}matcher.add("
+                f"{route_def.method!r}, {route_def.normalized_path!r}, {fn_name})"
+            )
 
     if ssg_pages:
         ssg_fn_indent = "    " if has_di else ""
@@ -1952,6 +2184,8 @@ def render_compiled_app_source(
 
     app_option_lines: list[str] = []
     shetab_ctor_extra_args: list[str] = []
+    if effective_require_auth:
+        shetab_ctor_extra_args.append("require_auth_by_default=True")
     if app_settings is not None:
         if app_settings.cors is not None:
             cors_cfg = app_settings.cors
@@ -2227,7 +2461,12 @@ def render_compiled_app_source(
                 "",
                 "def create_compiled_app(config: ShetabConfig | None = None) -> Shetab:",
                 '    """Instantiate a Shetab app backed by precompiled AOT handlers and DI."""',
-                "    resolved_config = config if config is not None else ShetabConfig()",
+                (
+                    "    resolved_config = config if config is not None else "
+                    "ShetabConfig(require_auth_by_default=True)"
+                    if effective_require_auth
+                    else "    resolved_config = config if config is not None else ShetabConfig()"
+                ),
                 "    container = DIContainer(_build_di_graph(resolved_config))",
                 "    matcher = _build_matcher(container)",
                 "",
@@ -2390,6 +2629,16 @@ def render_manifest_json(
                 "version": route_def.version,
                 "include_in_schema": route_def.include_in_schema,
                 "responses": [r.status_code for r in route_def.responses],
+                "auth": (
+                    {
+                        "scopes": list(route_def.auth.scopes),
+                        "www_authenticate": route_def.auth.www_authenticate,
+                    }
+                    if route_def.auth is not None
+                    else None
+                ),
+                "is_public": route_def.is_public,
+                "middleware_count": len(route_def.middlewares),
                 "source_file": route_def.source_file,
             }
             for route_def in routes
@@ -2602,7 +2851,13 @@ def build_compiled_artifacts(
         ssg_pages=ssg_records,
     )
     types_source = render_typescript_definitions(registry)
-    openapi_source = render_openapi_json(registry)
+    effective_require_auth = (
+        app_settings.require_auth_by_default if app_settings is not None else False
+    )
+    openapi_source = render_openapi_json(
+        registry,
+        require_auth_by_default=effective_require_auth,
+    )
 
     compiled_app_path.write_text(compiled_source, encoding="utf-8")
     manifest_path.write_text(manifest_source, encoding="utf-8")

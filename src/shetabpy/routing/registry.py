@@ -13,6 +13,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from shetabpy.core.metadata import (
     HTML_RENDER_MODES,
+    AuthMetadata,
     ParamSpec,
     ResponseSpec,
     RouteDefinition,
@@ -20,9 +21,11 @@ from shetabpy.core.metadata import (
 )
 from shetabpy.di.scopes import extract_inject_type
 from shetabpy.exceptions import DuplicateRouteError, RouteValidationError
+from shetabpy.http.middleware import Middleware, get_middleware_metadata
 from shetabpy.http.params import Cookie, Form, Header, Query
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
+from shetabpy.http.security import get_auth_metadata, is_public_target, merge_auth_metadata
 from shetabpy.rendering.html import SafeHTML
 from shetabpy.rendering.react.types import React
 from shetabpy.rendering.templates.engine import Template
@@ -225,10 +228,38 @@ def build_route_definition(
     parent_version: str | None = None,
     parent_include_in_schema: bool | None = None,
     parent_responses: tuple[ResponseSpec, ...] = (),
+    parent_auth: AuthMetadata | None = None,
+    parent_is_public: bool = False,
+    parent_middlewares: tuple[Middleware, ...] = (),
 ) -> RouteDefinition:
     """Validate *handler* + *metadata* and produce an immutable RouteDefinition."""
     if not callable(handler):
         raise RouteValidationError(f"Route handler {handler!r} is not callable.")
+
+    route_auth = get_auth_metadata(handler)
+    route_public = is_public_target(handler)
+    if route_auth is not None and route_public:
+        raise RouteValidationError(
+            f"Route {handler.__qualname__!r} cannot be decorated with both @Authorize and @Public."
+        )
+    if route_public:
+        resolved_auth: AuthMetadata | None = None
+        resolved_is_public = True
+    elif route_auth is not None:
+        resolved_auth = merge_auth_metadata(parent_auth, route_auth)
+        resolved_is_public = False
+    elif parent_is_public:
+        resolved_auth = None
+        resolved_is_public = True
+    else:
+        resolved_auth = parent_auth
+        resolved_is_public = False
+
+    resolved_middlewares = (
+        *parent_middlewares,
+        *get_middleware_metadata(handler),
+        *metadata.middlewares,
+    )
 
     controller_di_params: tuple[ParamSpec, ...] = ()
     if controller_cls is not None:
@@ -635,6 +666,9 @@ def build_route_definition(
         version=resolved_version,
         include_in_schema=resolved_include_in_schema,
         responses=resolved_responses,
+        auth=resolved_auth,
+        is_public=resolved_is_public,
+        middlewares=resolved_middlewares,
     )
 
 
@@ -707,6 +741,18 @@ class RouteRegistry:
         parent_include = ctrl_meta.include_in_schema if ctrl_meta is not None else None
         parent_responses = ctrl_meta.responses if ctrl_meta is not None else ()
 
+        ctrl_auth = get_auth_metadata(controller_cls)
+        ctrl_public = is_public_target(controller_cls)
+        if ctrl_auth is not None and ctrl_public:
+            raise RouteValidationError(
+                f"Controller {controller_cls.__qualname__!r} cannot be decorated with "
+                "both @Authorize and @Public."
+            )
+        ctrl_middlewares = (
+            *get_middleware_metadata(controller_cls),
+            *(ctrl_meta.middlewares if ctrl_meta is not None else ()),
+        )
+
         for attr_name in controller_cls.__dict__:
             raw_attr = controller_cls.__dict__[attr_name]
             if not callable(raw_attr):
@@ -723,6 +769,9 @@ class RouteRegistry:
                         parent_version=parent_version,
                         parent_include_in_schema=parent_include,
                         parent_responses=parent_responses,
+                        parent_auth=ctrl_auth,
+                        parent_is_public=ctrl_public,
+                        parent_middlewares=ctrl_middlewares,
                     )
                 )
 
@@ -747,6 +796,9 @@ class RouteRegistry:
                     parent_version=entry.version,
                     parent_include_in_schema=entry.include_in_schema,
                     parent_responses=entry.responses,
+                    parent_auth=entry.auth,
+                    parent_is_public=entry.is_public,
+                    parent_middlewares=entry.middlewares,
                 )
             )
 
