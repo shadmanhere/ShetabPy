@@ -30,6 +30,9 @@ templates = [
 images = [
     "pillow>=11.0,<13",
 ]
+redis = [
+    "redis>=5.2,<7",
+]
 
 [project.scripts]
 shetabpy = "shetabpy.cli.main:main"

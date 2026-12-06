@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from pydantic_core import to_json
 
+from shetabpy.cache import CacheBackend, CacheConfig, create_cache_backend
 from shetabpy.config import ShetabConfig
 from shetabpy.core.asgi import (
     ASGIHeader,
@@ -181,6 +182,8 @@ class Shetab:
         templates: TemplateConfig | None = None,
         react: ReactConfig | None = None,
         images: ImageConfig | None = None,
+        cache: CacheConfig | None = None,
+        cache_backend: CacheBackend | None = None,
         require_auth_by_default: bool | None = None,
         auto_discover: bool = True,
     ) -> None:
@@ -226,6 +229,12 @@ class Shetab:
         self._templates_config: TemplateConfig | None = templates
         self._react_config: ReactConfig | None = react
         self._images_config: ImageConfig | None = images
+        self._cache_config: CacheConfig = cache if cache is not None else CacheConfig()
+        self._cache_backend: CacheBackend = (
+            cache_backend
+            if cache_backend is not None
+            else create_cache_backend(self._cache_config)
+        )
         self._react_pool: NodeSSRPool | None = None
         self._react_lifecycle_attached: bool = False
         self._compiled: CompiledApplication | None = None
@@ -234,6 +243,16 @@ class Shetab:
         self.container: DIContainer = container if container is not None else DIContainer()
         if self.container.graph.get(ShetabConfig) is None:
             self.container.graph.add_instance(ShetabConfig, self.config, replace=True)
+        if self.container.graph.get(CacheConfig) is None:
+            self.container.graph.add_instance(CacheConfig, self._cache_config, replace=True)
+        if self.container.graph.get(CacheBackend) is None:
+            self.container.graph.add_instance(CacheBackend, self._cache_backend, replace=True)
+
+        async def _cache_startup() -> None:
+            await self._cache_backend.startup()
+
+        async def _cache_shutdown() -> None:
+            await self._cache_backend.shutdown()
 
         async def _di_startup() -> None:
             await self.container.startup()
@@ -241,8 +260,10 @@ class Shetab:
         async def _di_shutdown() -> None:
             await self.container.shutdown()
 
+        self.lifecycle.on_startup(_cache_startup)
         self.lifecycle.on_startup(_di_startup)
         self.lifecycle.on_shutdown(_di_shutdown)
+        self.lifecycle.on_shutdown(_cache_shutdown)
 
         if http_handler is not None:
             self._http_handler: HTTPHandler = http_handler
@@ -308,6 +329,8 @@ class Shetab:
             providers=self._providers,
             config=self.config,
             react_config=self._react_config,
+            cache_config=self._cache_config,
+            cache_backend=self._cache_backend,
         )
         self.container.graph = di_graph
         needs_template_engine = (
@@ -377,9 +400,21 @@ class Shetab:
             static_mounts=self._static_mounts,
             images_config=self._images_config,
             require_auth_by_default=self.config.require_auth_by_default,
+            cache_config=self._cache_config,
+            cache_backend=self._cache_backend,
         )
         self._compiled = compiled
         self._http_handler = compiled.http_handler
+
+    @property
+    def cache_config(self) -> CacheConfig:
+        """Return the CacheConfig configured on this application."""
+        return self._cache_config
+
+    @property
+    def cache_backend(self) -> CacheBackend:
+        """Return the CacheBackend instance configured on this application."""
+        return self._cache_backend
 
     @property
     def registry(self) -> RouteRegistry | None:

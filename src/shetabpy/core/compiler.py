@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from types import NoneType, UnionType
-from typing import Union, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Union, cast, get_args, get_origin
 from urllib.parse import parse_qs
 from uuid import UUID
 
@@ -18,6 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from shetabpy.config import ShetabConfig
 from shetabpy.core.asgi import (
+    ASGIHeader,
     HTTPHandler,
     HTTPScope,
     Receive,
@@ -40,6 +41,8 @@ from shetabpy.core.metadata import (
     ParamSpec,
     RenderMode,
     RouteDefinition,
+    ServerCacheMetadata,
+    get_server_cache_metadata,
 )
 from shetabpy.di.container import UNSET, DIContainer
 from shetabpy.di.providers import token_label
@@ -95,6 +98,9 @@ from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
 from shetabpy.typescript.generator import render_typescript_definitions
 from shetabpy.typescript.schemas import render_openapi_json
+
+if TYPE_CHECKING:
+    from shetabpy.cache import CacheBackend, CacheConfig
 
 _TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "f", "no", "n", "off"})
@@ -170,6 +176,72 @@ def resolve_route_middlewares_from_targets(
     elif metas:
         resolved.extend(metas[0].middlewares)
     return tuple(resolved)
+
+
+def wrap_send_with_default_headers(
+    send: Send,
+    default_headers: tuple[ASGIHeader, ...],
+) -> Send:
+    """Wrap an ASGI Send callable to apply default response headers (handler headers win)."""
+    if not default_headers:
+        return send
+
+    async def _wrapped_send(message: dict[str, object]) -> None:
+        if message.get("type") == "http.response.start":
+            raw_headers = message.get("headers")
+            existing: list[ASGIHeader] = (
+                list(cast("Iterable[ASGIHeader]", raw_headers)) if raw_headers is not None else []
+            )
+            present_names = {k.lower() for k, _ in existing}
+            missing = [(k, v) for k, v in default_headers if k.lower() not in present_names]
+            if missing:
+                updated = dict(message)
+                updated["headers"] = [*existing, *missing]
+                await send(updated)
+                return
+        await send(message)
+
+    return _wrapped_send
+
+
+def wrap_route_handler_with_auth(
+    route_handler: _CompiledDispatchFn,
+    scopes: tuple[str, ...],
+    *,
+    www_authenticate: str = "Bearer",
+    render_mode: RenderMode | None = None,
+    set_render_mode: bool = False,
+) -> _CompiledDispatchFn:
+    """Enforce route authorization before entering response cache or inner dispatch."""
+
+    async def _auth_wrapped(
+        scope: HTTPScope,
+        receive: Receive,
+        send: Send,
+        path_params: dict[str, str],
+    ) -> None:
+        if set_render_mode:
+            set_active_render_mode(render_mode)
+        require_auth(scopes, www_authenticate=www_authenticate)
+        await route_handler(scope, receive, send, path_params)
+
+    return _auth_wrapped
+
+
+def resolve_server_cache_metadata_from_target(
+    target: object,
+    *,
+    is_controller: bool = False,
+    method_name: str | None = None,
+) -> ServerCacheMetadata:
+    """Resolve compile-time ServerCacheMetadata from an imported AOT handler or controller."""
+    raw_handler = target
+    if is_controller and method_name is not None:
+        raw_handler = cast("type[object]", target).__dict__[method_name]
+    meta = get_server_cache_metadata(raw_handler)
+    if meta is None:
+        raise CompilationError(f"Expected @Cache metadata on AOT target {raw_handler!r}.")
+    return meta
 
 
 def coerce_bool(raw: str, param_name: str, *, location: str = "param") -> bool:
@@ -358,14 +430,26 @@ def build_di_graph(
     services: Sequence[type[object]] = (),
     providers: Sequence[Callable[..., object]] = (),
     config: ShetabConfig | None = None,
+    cache_config: CacheConfig | None = None,
+    cache_backend: CacheBackend | None = None,
     existing_graph: DependencyGraph | None = None,
     discovered: DiscoveryResult | None = None,
 ) -> DependencyGraph:
     """Discover, register, and validate the DependencyGraph for *registry*."""
+    from shetabpy.cache import CacheBackend, CacheConfig, create_cache_backend
+
     graph = existing_graph if existing_graph is not None else DependencyGraph()
     resolved_config = config if config is not None else ShetabConfig()
     if graph.get(ShetabConfig) is None:
         graph.add_instance(ShetabConfig, resolved_config, replace=True)
+    resolved_cache_cfg = cache_config if cache_config is not None else CacheConfig()
+    if graph.get(CacheConfig) is None:
+        graph.add_instance(CacheConfig, resolved_cache_cfg, replace=True)
+    if graph.get(CacheBackend) is None:
+        resolved_cache_backend = (
+            cache_backend if cache_backend is not None else create_cache_backend(resolved_cache_cfg)
+        )
+        graph.add_instance(CacheBackend, resolved_cache_backend, replace=True)
 
     scan_result = (
         discovered if discovered is not None else (discover_from_modules(scan) if scan else None)
@@ -417,6 +501,8 @@ def build_application_bundle(
     providers: Sequence[Callable[..., object]] = (),
     config: ShetabConfig | None = None,
     react_config: ReactConfig | None = None,
+    cache_config: CacheConfig | None = None,
+    cache_backend: CacheBackend | None = None,
 ) -> ApplicationBundle:
     """Discover routes, DI graph, and app-level HTTP/security settings in one pass."""
     discovered = discover_from_modules(scan) if scan else None
@@ -454,6 +540,8 @@ def build_application_bundle(
         services=services,
         providers=providers,
         config=config,
+        cache_config=cache_config,
+        cache_backend=cache_backend,
         discovered=discovered,
     )
     return ApplicationBundle(registry=registry, di_graph=di_graph, app_settings=app_settings)
@@ -469,6 +557,8 @@ def build_application_components(
     providers: Sequence[Callable[..., object]] = (),
     config: ShetabConfig | None = None,
     react_config: ReactConfig | None = None,
+    cache_config: CacheConfig | None = None,
+    cache_backend: CacheBackend | None = None,
 ) -> tuple[RouteRegistry, DependencyGraph]:
     """Perform single-pass discovery and build validated RouteRegistry + DependencyGraph."""
     bundle = build_application_bundle(
@@ -480,6 +570,8 @@ def build_application_components(
         providers=providers,
         config=config,
         react_config=react_config,
+        cache_config=cache_config,
+        cache_backend=cache_backend,
     )
     return (bundle.registry, bundle.di_graph)
 
@@ -537,6 +629,8 @@ def _build_specialized_route_handler(
     max_body_bytes: int,
     render_registry: RenderRegistry | None = None,
     require_auth_by_default: bool = False,
+    cache_config: CacheConfig | None = None,
+    cache_backend: CacheBackend | None = None,
 ) -> _CompiledDispatchFn:
     has_route_di = bool(route_def.di_params)
     has_ctrl_di = bool(route_def.controller_di_params)
@@ -571,6 +665,58 @@ def _build_specialized_route_handler(
         if route_def.auth is not None
         else (AuthMetadata() if require_auth_by_default and not route_def.is_public else None)
     )
+    default_headers = route_def.response_headers
+    server_cache_meta = route_def.server_cache
+
+    def _finalize_dispatch(inner: _CompiledDispatchFn) -> _CompiledDispatchFn:
+        wrapped: _CompiledDispatchFn = inner
+        if server_cache_meta is not None:
+            from shetabpy.cache import (
+                CacheBackend,
+                CacheConfig,
+                create_cache_backend,
+                wrap_route_handler_with_cache,
+            )
+
+            active_cache_cfg = cache_config
+            if active_cache_cfg is None and container is not None:
+                cfg_spec = container.graph.get(CacheConfig)
+                if cfg_spec is not None and cfg_spec.kind == "instance":
+                    active_cache_cfg = cast("CacheConfig", cfg_spec.target)
+            if active_cache_cfg is None:
+                active_cache_cfg = CacheConfig()
+
+            active_cache_backend = cache_backend
+            if active_cache_backend is None and container is not None:
+                backend_spec = container.graph.get(CacheBackend)
+                if backend_spec is not None and backend_spec.kind == "instance":
+                    active_cache_backend = cast("CacheBackend", backend_spec.target)
+            if active_cache_backend is None:
+                active_cache_backend = create_cache_backend(active_cache_cfg)
+
+            wrapped = wrap_route_handler_with_cache(
+                wrapped,
+                server_cache_meta,
+                active_cache_backend,
+                active_cache_cfg,
+                default_namespace=f"{route_def.handler_module}.{route_def.handler_qualname}",
+            )
+            if effective_auth is not None:
+                wrapped = wrap_route_handler_with_auth(
+                    wrapped,
+                    effective_auth.scopes,
+                    www_authenticate=effective_auth.www_authenticate,
+                    render_mode=effective_mode,
+                    set_render_mode=needs_render_mode_ctx,
+                )
+        if route_def.middlewares:
+            wrapped = wrap_route_handler_with_middlewares(
+                wrapped,
+                route_def.middlewares,
+                render_mode=effective_mode,
+                set_render_mode=needs_render_mode_ctx,
+            )
+        return wrapped
 
     static_controller_instance = (
         route_def.controller_cls()
@@ -668,11 +814,13 @@ def _build_specialized_route_handler(
             del path_params
             if needs_render_mode_ctx:
                 set_active_render_mode(effective_mode)
-            if effective_auth is not None:
+            if effective_auth is not None and server_cache_meta is None:
                 require_auth(
                     effective_auth.scopes,
                     www_authenticate=effective_auth.www_authenticate,
                 )
+            if default_headers:
+                send = wrap_send_with_default_headers(send, default_headers)
             if is_async:
                 result = await cast("Awaitable[object]", raw_callable())
             else:
@@ -686,16 +834,7 @@ def _build_specialized_route_handler(
                 return
             await _send_result(result, scope, receive, send)
 
-        return (
-            wrap_route_handler_with_middlewares(
-                _dispatch_no_params,
-                route_def.middlewares,
-                render_mode=effective_mode,
-                set_render_mode=needs_render_mode_ctx,
-            )
-            if route_def.middlewares
-            else _dispatch_no_params
-        )
+        return _finalize_dispatch(_dispatch_no_params)
 
     all_app_scoped_di = (
         container is not None
@@ -868,11 +1007,13 @@ def _build_specialized_route_handler(
     ) -> None:
         if needs_render_mode_ctx:
             set_active_render_mode(effective_mode)
-        if effective_auth is not None:
+        if effective_auth is not None and server_cache_meta is None:
             require_auth(
                 effective_auth.scopes,
                 www_authenticate=effective_auth.www_authenticate,
             )
+        if default_headers:
+            send = wrap_send_with_default_headers(send, default_headers)
         kwargs = await _extract_http_kwargs(scope, receive, path_params) if has_http_params else {}
 
         if not needs_di:
@@ -951,16 +1092,7 @@ def _build_specialized_route_handler(
 
         await send_json_bytes(send, status_code, encoded_fallback)
 
-    return (
-        wrap_route_handler_with_middlewares(
-            _dispatch,
-            route_def.middlewares,
-            render_mode=effective_mode,
-            set_render_mode=needs_render_mode_ctx,
-        )
-        if route_def.middlewares
-        else _dispatch
-    )
+    return _finalize_dispatch(_dispatch)
 
 
 def suppress_body_send(send: Send) -> Send:
@@ -985,6 +1117,8 @@ def compile_registry(
     static_mounts: Sequence[StaticMount] = (),
     images_config: ImageConfig | None = None,
     require_auth_by_default: bool = False,
+    cache_config: CacheConfig | None = None,
+    cache_backend: CacheBackend | None = None,
 ) -> CompiledApplication:
     """Compile a frozen RouteRegistry into an O(1)+trie ASGI HTTPHandler."""
     registry.freeze()
@@ -995,6 +1129,8 @@ def compile_registry(
             max_body_bytes=max_body_bytes,
             render_registry=render_registry,
             require_auth_by_default=require_auth_by_default,
+            cache_config=cache_config,
+            cache_backend=cache_backend,
         )
     )
     image_responder = ImageOptimizerResponder(images_config) if images_config is not None else None
@@ -1317,6 +1453,32 @@ def render_compiled_app_source(
     )
     has_di_routes = any(r.di_params or r.controller_di_params for r in active_runtime_routes)
     has_di = has_di_providers or has_di_routes
+    has_cached_routes = any(r.server_cache is not None for r in active_runtime_routes)
+    has_default_headers = any(bool(r.response_headers) for r in active_runtime_routes)
+    uses_matcher_builder = has_di or has_cached_routes
+
+    ssg_route_by_path: dict[str, RouteDefinition] = {
+        r.normalized_path: r for idx, r in enumerate(routes) if effective_modes[idx] == "ssg"
+    }
+    ssg_cache_control_list: list[str] = []
+    ssg_extra_headers_list: list[tuple[ASGIHeader, ...]] = []
+    for rec in ssg_pages:
+        src_route = ssg_route_by_path.get(rec.source_route)
+        cc_val = (
+            src_route.cache_control.header_value
+            if src_route is not None and src_route.cache_control is not None
+            else "public, max-age=3600"
+        )
+        extra_hdrs: tuple[ASGIHeader, ...] = (
+            tuple((k, v) for k, v in src_route.response_headers if k.lower() != b"cache-control")
+            if src_route is not None
+            else ()
+        )
+        ssg_cache_control_list.append(cc_val)
+        ssg_extra_headers_list.append(extra_hdrs)
+    has_ssg_extra_headers = any(bool(hdrs) for hdrs in ssg_extra_headers_list)
+    needs_default_headers_helper = has_default_headers or has_ssg_extra_headers
+
     has_cors = app_settings is not None and app_settings.cors is not None
     has_sec_headers = app_settings is not None and app_settings.security_headers is not None
     has_middlewares = app_settings is not None and bool(app_settings.middlewares)
@@ -1336,6 +1498,14 @@ def render_compiled_app_source(
         )
         for idx, route_def in enumerate(routes)
     )
+    has_cached_route_auth = any(
+        effective_auths[idx] is not None
+        and route_def.server_cache is not None
+        and not (
+            effective_modes[idx] == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes
+        )
+        for idx, route_def in enumerate(routes)
+    )
     has_route_middlewares = any(
         bool(route_def.middlewares)
         and not (
@@ -1343,6 +1513,33 @@ def render_compiled_app_source(
         )
         for idx, route_def in enumerate(routes)
     )
+
+    def _is_top_level_symbol(obj: object) -> bool:
+        mod = getattr(obj, "__module__", None)
+        qual = getattr(obj, "__qualname__", None)
+        return (
+            isinstance(mod, str)
+            and isinstance(qual, str)
+            and "<locals>" not in qual
+            and "<lambda>" not in qual
+            and "." not in qual
+        )
+
+    needs_server_cache_meta_type = False
+    needs_resolve_cache_meta_helper = False
+    for route_def in active_runtime_routes:
+        cache_meta = route_def.server_cache
+        if cache_meta is None:
+            continue
+        needs_server_cache_meta_type = True
+        key_ok = (
+            cache_meta.key is None
+            or isinstance(cache_meta.key, str)
+            or _is_top_level_symbol(cache_meta.key)
+        )
+        cond_ok = cache_meta.condition is None or _is_top_level_symbol(cache_meta.condition)
+        if not (key_ok and cond_ok):
+            needs_resolve_cache_meta_helper = True
     needs_resolve_route_mw_helper = False
     for idx, route_def in enumerate(routes):
         if not route_def.middlewares or (
@@ -1480,9 +1677,14 @@ def render_compiled_app_source(
 
     imports = _ImportTracker()
     asgi_imports = ["HTTPScope", "Receive", "Send"]
+    if needs_default_headers_helper:
+        asgi_imports.insert(0, "ASGIHeader")
     if needs_send_html_bytes:
         asgi_imports.append("send_html_bytes")
     asgi_imports.append("send_json_bytes")
+    cache_imports = ["CacheBackend", "CacheConfig", "create_cache_backend"]
+    if has_cached_routes:
+        cache_imports.append("wrap_route_handler_with_cache")
     lines: list[str] = [
         '"""Auto-generated by `shetabpy build`. Do not edit manually."""',
         "",
@@ -1495,6 +1697,7 @@ def render_compiled_app_source(
         "from pydantic import TypeAdapter, ValidationError",
         "",
         "from shetabpy.application import Shetab",
+        f"from shetabpy.cache import {', '.join(cache_imports)}",
         "from shetabpy.config import ShetabConfig",
         f"from shetabpy.core.asgi import {', '.join(asgi_imports)}",
         "from shetabpy.core.compiler import (",
@@ -1507,9 +1710,21 @@ def render_compiled_app_source(
         "    parse_query_params,",
         "    read_request_body,",
         *(["    resolve_route_middlewares_from_targets,"] if needs_resolve_route_mw_helper else []),
+        *(
+            ["    resolve_server_cache_metadata_from_target,"]
+            if needs_resolve_cache_meta_helper
+            else []
+        ),
         "    suppress_body_send,",
+        *(["    wrap_route_handler_with_auth,"] if has_cached_route_auth else []),
         *(["    wrap_route_handler_with_middlewares,"] if has_route_middlewares else []),
+        *(["    wrap_send_with_default_headers,"] if needs_default_headers_helper else []),
         ")",
+        *(
+            ["from shetabpy.core.metadata import ServerCacheMetadata"]
+            if needs_server_cache_meta_type
+            else []
+        ),
         "from shetabpy.http.request import Request",
         "from shetabpy.http.response import Response",
     ]
@@ -1586,9 +1801,15 @@ def render_compiled_app_source(
     if has_di:
         di_lines.extend(
             [
-                "def _build_di_graph(config: ShetabConfig) -> DependencyGraph:",
+                "def _build_di_graph(",
+                "    config: ShetabConfig,",
+                "    cache_config: CacheConfig,",
+                "    cache_backend: CacheBackend,",
+                ") -> DependencyGraph:",
                 "    graph = DependencyGraph()",
                 "    graph.add_instance(ShetabConfig, config, replace=True)",
+                "    graph.add_instance(CacheConfig, cache_config, replace=True)",
+                "    graph.add_instance(CacheBackend, cache_backend, replace=True)",
             ]
         )
         if di_graph is not None:
@@ -1621,8 +1842,13 @@ def render_compiled_app_source(
         file_route_marker = get_file_route_marker(route_def.handler)
         if file_route_marker is not None:
             fn_name = f"_route_{idx}"
-            outer_indent = "" if not has_di else "    "
-            inner_indent = "    " if not has_di else "        "
+            outer_indent = "" if not uses_matcher_builder else "    "
+            inner_indent = "    " if not uses_matcher_builder else "        "
+            if route_def.response_headers:
+                adapter_lines.append(
+                    f"_DEFAULT_HEADERS_{idx}: tuple[ASGIHeader, ...] = "
+                    f"{route_def.response_headers!r}"
+                )
             handler_lines.extend(
                 [
                     f"{outer_indent}async def {fn_name}(",
@@ -1641,6 +1867,14 @@ def render_compiled_app_source(
                         if effective_auth is not None
                         else []
                     ),
+                    *(
+                        [
+                            f"{inner_indent}send = wrap_send_with_default_headers("
+                            f"send, _DEFAULT_HEADERS_{idx})"
+                        ]
+                        if route_def.response_headers
+                        else []
+                    ),
                     f"{inner_indent}_req = Request(scope, receive, path_params=path_params)",
                     (
                         f"{inner_indent}await _REACT_RENDERER.render("
@@ -1651,8 +1885,9 @@ def render_compiled_app_source(
                     "",
                 ]
             )
+            matcher_indent = "    " if uses_matcher_builder else ""
             matcher_lines.append(
-                f"{outer_indent}matcher.add('GET', {route_def.normalized_path!r}, {fn_name})"
+                f"{matcher_indent}matcher.add('GET', {route_def.normalized_path!r}, {fn_name})"
             )
             continue
         is_python_html_route = effective_mode == "python"
@@ -1736,25 +1971,34 @@ def render_compiled_app_source(
                     f"{resp_adapter_name}: TypeAdapter[object] = TypeAdapter(object)"
                 )
 
+        if route_def.response_headers:
+            adapter_lines.append(
+                f"_DEFAULT_HEADERS_{idx}: tuple[ASGIHeader, ...] = {route_def.response_headers!r}"
+            )
+
         fn_name = f"_route_{idx}"
-        indent = "    " if not has_di else "        "
+        indent = "    " if not uses_matcher_builder else "        "
         handler_lines.extend(
             [
-                f"{indent[:-4] if has_di else ''}async def {fn_name}(",
+                f"{indent[:-4] if uses_matcher_builder else ''}async def {fn_name}(",
                 f"{indent}scope: HTTPScope,",
                 f"{indent}receive: Receive,",
                 f"{indent}send: Send,",
                 f"{indent}path_params: dict[str, str],",
-                f"{indent[:-4] if has_di else ''}) -> None:",
+                f"{indent[:-4] if uses_matcher_builder else ''}) -> None:",
             ]
         )
         if route_sets_render_ctx:
             handler_lines.append(f"{indent}set_active_render_mode({effective_mode!r})")
-        if effective_auth is not None:
+        if effective_auth is not None and route_def.server_cache is None:
             handler_lines.append(
                 f"{indent}require_auth("
                 f"{effective_auth.scopes!r}, "
                 f"www_authenticate={effective_auth.www_authenticate!r})"
+            )
+        if route_def.response_headers:
+            handler_lines.append(
+                f"{indent}send = wrap_send_with_default_headers(send, _DEFAULT_HEADERS_{idx})"
             )
 
         call_args: list[str] = []
@@ -2089,6 +2333,97 @@ def render_compiled_app_source(
                     ]
                 )
 
+        matcher_indent = "    " if uses_matcher_builder else ""
+        current_fn = fn_name
+
+        if route_def.server_cache is not None:
+            cache_var = f"_ROUTE_CACHE_{idx}"
+            cache_meta = route_def.server_cache
+            key_ok = (
+                cache_meta.key is None
+                or isinstance(cache_meta.key, str)
+                or _is_top_level_symbol(cache_meta.key)
+            )
+            cond_ok = cache_meta.condition is None or _is_top_level_symbol(cache_meta.condition)
+            if key_ok and cond_ok:
+                if cache_meta.key is None or isinstance(cache_meta.key, str):
+                    key_expr = repr(cache_meta.key)
+                else:
+                    assert cache_meta.key is not None
+                    key_expr = imports.add(cache_meta.key.__module__, cache_meta.key.__qualname__)
+                if cache_meta.condition is None:
+                    cond_expr = "None"
+                else:
+                    cond_expr = imports.add(
+                        cache_meta.condition.__module__,
+                        cache_meta.condition.__qualname__,
+                    )
+                adapter_lines.extend(
+                    [
+                        f"{cache_var} = ServerCacheMetadata(",
+                        f"    ttl={cache_meta.ttl!r},",
+                        f"    key={key_expr},",
+                        f"    vary={cache_meta.vary!r},",
+                        f"    namespace={cache_meta.namespace!r},",
+                        f"    condition={cond_expr},",
+                        ")",
+                    ]
+                )
+            elif (
+                route_def.router_module is not None
+                and route_def.router_name is not None
+                and route_def.router_entry_index is not None
+            ):
+                router_cache_alias = imports.add(route_def.router_module, route_def.router_name)
+                adapter_lines.append(
+                    f"{cache_var}: ServerCacheMetadata = "
+                    "resolve_server_cache_metadata_from_target("
+                    f"{router_cache_alias}.entry_handler({route_def.router_entry_index}))"
+                )
+            elif route_def.controller_cls is not None:
+                adapter_lines.append(
+                    f"{cache_var}: ServerCacheMetadata = "
+                    "resolve_server_cache_metadata_from_target("
+                    f"{handler_alias}, is_controller=True, "
+                    f"method_name={route_def.handler.__name__!r})"
+                )
+            else:
+                adapter_lines.append(
+                    f"{cache_var}: ServerCacheMetadata = "
+                    "resolve_server_cache_metadata_from_target("
+                    f"{handler_alias})"
+                )
+
+            cached_fn = f"_cached_route_{idx}"
+            default_ns = f"{route_def.handler_module}.{route_def.handler_qualname}"
+            matcher_lines.extend(
+                [
+                    f"{matcher_indent}{cached_fn} = wrap_route_handler_with_cache(",
+                    f"{matcher_indent}    {current_fn},",
+                    f"{matcher_indent}    {cache_var},",
+                    f"{matcher_indent}    cache_backend,",
+                    f"{matcher_indent}    cache_config,",
+                    f"{matcher_indent}    default_namespace={default_ns!r},",
+                    f"{matcher_indent})",
+                ]
+            )
+            current_fn = cached_fn
+            if effective_auth is not None:
+                auth_fn = f"_auth_route_{idx}"
+                matcher_lines.extend(
+                    [
+                        f"{matcher_indent}{auth_fn} = wrap_route_handler_with_auth(",
+                        f"{matcher_indent}    {current_fn},",
+                        f"{matcher_indent}    {effective_auth.scopes!r},",
+                        f"{matcher_indent}    "
+                        f"www_authenticate={effective_auth.www_authenticate!r},",
+                        f"{matcher_indent}    render_mode={effective_mode!r},",
+                        f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
+                        f"{matcher_indent})",
+                    ]
+                )
+                current_fn = auth_fn
+
         if route_def.middlewares:
             mw_var = f"_ROUTE_MW_{idx}"
             if (
@@ -2130,35 +2465,38 @@ def render_compiled_app_source(
                     f"route_method={route_def.method!r}, route_path={route_def.path!r})"
                 )
 
-            matcher_indent = "    " if has_di else ""
             wrapped_fn = f"_wrapped_route_{idx}"
             matcher_lines.extend(
                 [
                     f"{matcher_indent}{wrapped_fn} = wrap_route_handler_with_middlewares(",
-                    f"{matcher_indent}    {fn_name},",
+                    f"{matcher_indent}    {current_fn},",
                     f"{matcher_indent}    {mw_var},",
                     f"{matcher_indent}    render_mode={effective_mode!r},",
                     f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
                     f"{matcher_indent})",
-                    f"{matcher_indent}matcher.add("
-                    f"{route_def.method!r}, {route_def.normalized_path!r}, {wrapped_fn})",
                 ]
             )
-        else:
-            matcher_lines.append(
-                f"{'    ' if has_di else ''}matcher.add("
-                f"{route_def.method!r}, {route_def.normalized_path!r}, {fn_name})"
-            )
+            current_fn = wrapped_fn
+
+        matcher_lines.append(
+            f"{matcher_indent}matcher.add("
+            f"{route_def.method!r}, {route_def.normalized_path!r}, {current_fn})"
+        )
 
     if ssg_pages:
-        ssg_fn_indent = "    " if has_di else ""
-        ssg_body_indent = "        " if has_di else "    "
+        ssg_fn_indent = "    " if uses_matcher_builder else ""
+        ssg_body_indent = "        " if uses_matcher_builder else "    "
         adapter_lines.append("_SSG_STATIC_FILES: tuple[Path, ...] = (")
         for rec in ssg_pages:
             adapter_lines.append(f"    Path({Path(rec.file_path).as_posix()!r}),")
         adapter_lines.append(")")
         for ssg_idx, rec in enumerate(ssg_pages):
             ssg_fn = f"_ssg_route_{ssg_idx}"
+            extra_hdrs = ssg_extra_headers_list[ssg_idx]
+            if extra_hdrs:
+                adapter_lines.append(
+                    f"_SSG_HEADERS_{ssg_idx}: tuple[ASGIHeader, ...] = {extra_hdrs!r}"
+                )
             handler_lines.extend(
                 [
                     f"{ssg_fn_indent}async def {ssg_fn}(",
@@ -2169,17 +2507,26 @@ def render_compiled_app_source(
                     f"{ssg_fn_indent}) -> None:",
                     f"{ssg_body_indent}del receive, path_params",
                     f"{ssg_body_indent}set_active_render_mode('ssg')",
+                    *(
+                        [
+                            f"{ssg_body_indent}send = wrap_send_with_default_headers("
+                            f"send, _SSG_HEADERS_{ssg_idx})"
+                        ]
+                        if extra_hdrs
+                        else []
+                    ),
                     f"{ssg_body_indent}await serve_static_file(",
                     f"{ssg_body_indent}    _SSG_STATIC_FILES[{ssg_idx}],",
                     f"{ssg_body_indent}    scope,",
                     f"{ssg_body_indent}    send,",
-                    f"{ssg_body_indent}    cache_control='public, max-age=3600',",
+                    f"{ssg_body_indent}    cache_control={ssg_cache_control_list[ssg_idx]!r},",
                     f"{ssg_body_indent})",
                     "",
                 ]
             )
             matcher_lines.append(
-                f"{'    ' if has_di else ''}matcher.add('GET', {rec.url_path!r}, {ssg_fn})"
+                f"{'    ' if uses_matcher_builder else ''}"
+                f"matcher.add('GET', {rec.url_path!r}, {ssg_fn})"
             )
 
     app_option_lines: list[str] = []
@@ -2368,7 +2715,7 @@ def render_compiled_app_source(
 
     extra_kwargs_multiline = [f"        {arg}," for arg in shetab_ctor_extra_args]
 
-    if not has_di:
+    if not uses_matcher_builder:
         lines.extend(handler_lines)
         lines.append("matcher: RouteMatcher[_RouteHandler] = RouteMatcher()")
         lines.extend(matcher_lines)
@@ -2422,11 +2769,26 @@ def render_compiled_app_source(
                 "    raise HTTPException(404, 'Not Found', error_code='not_found')",
                 "",
                 "",
-                "def create_compiled_app(config: ShetabConfig | None = None) -> Shetab:",
+                "def create_compiled_app(",
+                "    config: ShetabConfig | None = None,",
+                "    *,",
+                "    cache_config: CacheConfig | None = None,",
+                "    cache_backend: CacheBackend | None = None,",
+                ") -> Shetab:",
                 '    """Instantiate a Shetab application backed by precompiled AOT handlers."""',
+                "    resolved_cache_config = (",
+                "        cache_config if cache_config is not None else CacheConfig()",
+                "    )",
+                "    resolved_cache_backend = (",
+                "        cache_backend",
+                "        if cache_backend is not None",
+                "        else create_cache_backend(resolved_cache_config)",
+                "    )",
                 "    compiled_app = Shetab(",
                 "        config=config,",
                 "        http_handler=_compiled_http_handler,",
+                "        cache=resolved_cache_config,",
+                "        cache_backend=resolved_cache_backend,",
                 *extra_kwargs_multiline,
                 "    )",
                 *(
@@ -2445,10 +2807,21 @@ def render_compiled_app_source(
             ]
         )
     else:
-        lines.extend(di_lines)
+        if has_di:
+            lines.extend(di_lines)
+        matcher_params_list: list[str] = []
+        matcher_args_list: list[str] = []
+        if has_di:
+            matcher_params_list.append("container: DIContainer")
+            matcher_args_list.append("container")
+        if has_cached_routes:
+            matcher_params_list.extend(["cache_config: CacheConfig", "cache_backend: CacheBackend"])
+            matcher_args_list.extend(["resolved_cache_config", "resolved_cache_backend"])
+        matcher_sig = ", ".join(matcher_params_list)
+        matcher_call_args = ", ".join(matcher_args_list)
         lines.extend(
             [
-                "def _build_matcher(container: DIContainer) -> RouteMatcher[_RouteHandler]:",
+                f"def _build_matcher({matcher_sig}) -> RouteMatcher[_RouteHandler]:",
                 "    matcher: RouteMatcher[_RouteHandler] = RouteMatcher()",
             ]
         )
@@ -2459,16 +2832,41 @@ def render_compiled_app_source(
                 "    return matcher",
                 "",
                 "",
-                "def create_compiled_app(config: ShetabConfig | None = None) -> Shetab:",
-                '    """Instantiate a Shetab app backed by precompiled AOT handlers and DI."""',
+                "def create_compiled_app(",
+                "    config: ShetabConfig | None = None,",
+                "    *,",
+                "    cache_config: CacheConfig | None = None,",
+                "    cache_backend: CacheBackend | None = None,",
+                ") -> Shetab:",
+                '    """Instantiate a Shetab app backed by precompiled AOT handlers."""',
                 (
                     "    resolved_config = config if config is not None else "
                     "ShetabConfig(require_auth_by_default=True)"
                     if effective_require_auth
                     else "    resolved_config = config if config is not None else ShetabConfig()"
                 ),
-                "    container = DIContainer(_build_di_graph(resolved_config))",
-                "    matcher = _build_matcher(container)",
+                "    resolved_cache_config = (",
+                "        cache_config if cache_config is not None else CacheConfig()",
+                "    )",
+                "    resolved_cache_backend = (",
+                "        cache_backend",
+                "        if cache_backend is not None",
+                "        else create_cache_backend(resolved_cache_config)",
+                "    )",
+                *(
+                    [
+                        "    container = DIContainer(",
+                        "        _build_di_graph(",
+                        "            resolved_config,",
+                        "            resolved_cache_config,",
+                        "            resolved_cache_backend,",
+                        "        )",
+                        "    )",
+                    ]
+                    if has_di
+                    else []
+                ),
+                f"    matcher = _build_matcher({matcher_call_args})",
                 "",
                 "    async def _compiled_http_handler(",
                 "        scope: HTTPScope,",
@@ -2519,7 +2917,9 @@ def render_compiled_app_source(
                 "    compiled_app = Shetab(",
                 "        config=resolved_config,",
                 "        http_handler=_compiled_http_handler,",
-                "        container=container,",
+                *(["        container=container,"] if has_di else []),
+                "        cache=resolved_cache_config,",
+                "        cache_backend=resolved_cache_backend,",
                 *extra_kwargs_multiline,
                 "    )",
                 *(
@@ -2639,6 +3039,23 @@ def render_manifest_json(
                 ),
                 "is_public": route_def.is_public,
                 "middleware_count": len(route_def.middlewares),
+                "cache_control": (
+                    route_def.cache_control.header_value
+                    if route_def.cache_control is not None
+                    else None
+                ),
+                "response_headers": {
+                    k.decode("ascii"): v.decode("latin-1") for k, v in route_def.response_headers
+                },
+                "server_cache": (
+                    {
+                        "ttl": route_def.server_cache.ttl,
+                        "namespace": route_def.server_cache.namespace,
+                        "vary": list(route_def.server_cache.vary),
+                    }
+                    if route_def.server_cache is not None
+                    else None
+                ),
                 "source_file": route_def.source_file,
             }
             for route_def in routes

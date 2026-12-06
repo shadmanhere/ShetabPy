@@ -14,10 +14,12 @@ from pydantic import BaseModel, TypeAdapter
 from shetabpy.core.metadata import (
     HTML_RENDER_MODES,
     AuthMetadata,
+    CacheControlMetadata,
     ParamSpec,
     ResponseSpec,
     RouteDefinition,
     RouteMetadata,
+    get_server_cache_metadata,
 )
 from shetabpy.di.scopes import extract_inject_type
 from shetabpy.exceptions import DuplicateRouteError, RouteValidationError
@@ -31,7 +33,9 @@ from shetabpy.rendering.react.types import React
 from shetabpy.rendering.templates.engine import Template
 from shetabpy.rendering.types import RenderResult
 from shetabpy.routing.decorators import (
+    get_cache_control_metadata,
     get_controller_metadata,
+    get_response_header_metadata,
     get_route_metadata,
     get_version_metadata,
     merge_responses,
@@ -231,6 +235,8 @@ def build_route_definition(
     parent_auth: AuthMetadata | None = None,
     parent_is_public: bool = False,
     parent_middlewares: tuple[Middleware, ...] = (),
+    parent_cache_control: CacheControlMetadata | None = None,
+    parent_response_headers: tuple[tuple[str, str], ...] = (),
 ) -> RouteDefinition:
     """Validate *handler* + *metadata* and produce an immutable RouteDefinition."""
     if not callable(handler):
@@ -631,6 +637,38 @@ def build_route_definition(
     route_name = metadata.name or handler.__name__
     is_async = inspect.iscoroutinefunction(handler)
 
+    route_cache_control = get_cache_control_metadata(handler)
+    resolved_cache_control = (
+        route_cache_control if route_cache_control is not None else parent_cache_control
+    )
+    merged_header_bytes: dict[str, bytes] = {}
+    if parent_cache_control is not None:
+        merged_header_bytes["cache-control"] = parent_cache_control.header_bytes
+    for h_name, h_val in parent_response_headers:
+        merged_header_bytes[h_name] = h_val.encode("latin-1")
+    if route_cache_control is not None:
+        merged_header_bytes["cache-control"] = route_cache_control.header_bytes
+    for h_name, h_val in get_response_header_metadata(handler):
+        merged_header_bytes[h_name] = h_val.encode("latin-1")
+    resolved_response_headers = tuple(
+        (h_name.encode("ascii"), h_val_bytes) for h_name, h_val_bytes in merged_header_bytes.items()
+    )
+
+    server_cache_meta = get_server_cache_metadata(handler)
+    if server_cache_meta is not None:
+        if server_cache_meta.condition is not None and not callable(server_cache_meta.condition):
+            raise RouteValidationError(
+                f"Invalid @Cache condition on route {metadata.method} {normalized_path!r}."
+            )
+        if (
+            server_cache_meta.key is not None
+            and not isinstance(server_cache_meta.key, str)
+            and not callable(server_cache_meta.key)
+        ):
+            raise RouteValidationError(
+                f"Invalid @Cache key on route {metadata.method} {normalized_path!r}."
+            )
+
     return RouteDefinition(
         method=metadata.method,
         path=metadata.path,
@@ -669,6 +707,9 @@ def build_route_definition(
         auth=resolved_auth,
         is_public=resolved_is_public,
         middlewares=resolved_middlewares,
+        cache_control=resolved_cache_control,
+        response_headers=resolved_response_headers,
+        server_cache=server_cache_meta,
     )
 
 
@@ -752,6 +793,8 @@ class RouteRegistry:
             *get_middleware_metadata(controller_cls),
             *(ctrl_meta.middlewares if ctrl_meta is not None else ()),
         )
+        ctrl_cache_control = get_cache_control_metadata(controller_cls)
+        ctrl_response_headers = get_response_header_metadata(controller_cls)
 
         for attr_name in controller_cls.__dict__:
             raw_attr = controller_cls.__dict__[attr_name]
@@ -772,6 +815,8 @@ class RouteRegistry:
                         parent_auth=ctrl_auth,
                         parent_is_public=ctrl_public,
                         parent_middlewares=ctrl_middlewares,
+                        parent_cache_control=ctrl_cache_control,
+                        parent_response_headers=ctrl_response_headers,
                     )
                 )
 

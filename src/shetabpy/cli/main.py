@@ -476,6 +476,38 @@ SHETAB_DB_USE_NULL_POOL=false
 # Automatically commit open transactions when a request-scoped AsyncSession exits
 # without error (true | false). Default false; explicit `transaction()` is recommended.
 SHETAB_DB_AUTO_COMMIT=false
+
+# ==============================================================================
+# Cache Configuration (CacheConfig, prefix: SHETAB_CACHE_)
+# ==============================================================================
+
+# Cache backend implementation: filesystem | memory | redis | noop | pkg.mod:factory.
+# Default is filesystem (safe for 500MB/1-vCPU VPS; switch to redis for Kubernetes).
+SHETAB_CACHE_BACKEND=filesystem
+
+# Directory where FilesystemCacheBackend stores sharded cache files (used when backend=filesystem).
+SHETAB_CACHE_DIR=.shetab/cache
+
+# Maximum total cached bytes on disk for filesystem backend (integer >= 1; default 100 MiB).
+SHETAB_CACHE_MAX_BYTES=104857600
+
+# Maximum number of entries in filesystem or memory cache backends (integer >= 1).
+SHETAB_CACHE_MAX_ENTRIES=10000
+
+# Redis connection URL (required when backend=redis, e.g. redis://localhost:6379/0).
+SHETAB_CACHE_URL=
+
+# Key prefix prepended to keys stored by RedisCacheBackend.
+SHETAB_CACHE_KEY_PREFIX=shetab:
+
+# Default @Cache TTL in seconds when ttl= is omitted on the decorator (integer >= 1).
+SHETAB_CACHE_DEFAULT_TTL=300
+
+# Fail open on cache backend read/write errors instead of failing the HTTP request (true | false).
+SHETAB_CACHE_FAIL_OPEN=true
+
+# Redis socket connect/read timeout in seconds (float > 0; used when backend=redis).
+SHETAB_CACHE_SOCKET_TIMEOUT=2.0
 """
 
 

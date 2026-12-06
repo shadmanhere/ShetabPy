@@ -237,8 +237,36 @@ class DIContainer:
             kwargs[dep.name] = await self.resolve(dep.token, request_scope=request_scope)
 
         if spec.kind == "class":
+            from shetabpy.cache.decorators import (
+                get_server_cache_metadata,
+                wrap_service_cached_methods,
+            )
+            from shetabpy.cache.interfaces import CacheBackend, CacheConfig
+
             cls = cast("Callable[..., object]", spec.target)
-            return cls(**kwargs)
+            instance = cls(**kwargs)
+            if not isinstance(instance, CacheBackend) and any(
+                get_server_cache_metadata(v) is not None
+                for v in type(instance).__dict__.values()
+                if callable(v)
+            ):
+                backend_spec = self.graph.get(CacheBackend)
+                if backend_spec is not None:
+                    cache_backend = cast(
+                        "CacheBackend",
+                        await self.resolve(CacheBackend, request_scope=request_scope),
+                    )
+                    cfg_spec = self.graph.get(CacheConfig)
+                    cache_config = (
+                        cast(
+                            "CacheConfig",
+                            await self.resolve(CacheConfig, request_scope=request_scope),
+                        )
+                        if cfg_spec is not None
+                        else CacheConfig()
+                    )
+                    wrap_service_cached_methods(instance, cache_backend, cache_config)
+            return instance
 
         if spec.kind == "sync_factory":
             fn = cast("Callable[..., object]", spec.target)

@@ -7,14 +7,18 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol, cast
 
 from shetabpy.core.metadata import (
+    CACHE_CONTROL_META_ATTR,
     CONTROLLER_META_ATTR,
+    RESPONSE_HEADER_META_ATTR,
     ROUTE_META_ATTR,
     VALID_HTTP_METHODS,
     VALID_RENDER_MODES,
     VERSION_META_ATTR,
+    CacheControlMetadata,
     ControllerMetadata,
     HTTPMethod,
     RenderMode,
+    ResponseHeaderMetadata,
     ResponseSpec,
     RouteMetadata,
     VersionMetadata,
@@ -23,6 +27,7 @@ from shetabpy.exceptions import RouteValidationError
 from shetabpy.http.middleware import Middleware
 
 _VERSION_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 ResponsesInput = Mapping[int, object] | Sequence[ResponseSpec] | None
 
@@ -40,6 +45,12 @@ class ControllerDecorator(Protocol):
 
 
 class VersionDecorator(Protocol):
+    """Protocol preserving the decorated route or controller's exact static type."""
+
+    def __call__[TTarget: Callable[..., object]](self, target: TTarget) -> TTarget: ...
+
+
+class HeaderDecorator(Protocol):
     """Protocol preserving the decorated route or controller's exact static type."""
 
     def __call__[TTarget: Callable[..., object]](self, target: TTarget) -> TTarget: ...
@@ -509,3 +520,129 @@ def get_version_metadata(obj: object) -> VersionMetadata | None:
     if isinstance(raw, VersionMetadata):
         return raw
     return None
+
+
+def _validate_non_negative_seconds(value: int | None, directive: str) -> int | None:
+    if value is None:
+        return None
+    raw_val = cast("object", value)
+    if isinstance(raw_val, bool) or not isinstance(raw_val, int) or raw_val < 0:
+        raise RouteValidationError(
+            f"@CacheControl {directive} must be a non-negative integer, got {value!r}."
+        )
+    return raw_val
+
+
+def CacheControl(
+    *,
+    max_age: int | None = None,
+    s_maxage: int | None = None,
+    public: bool = False,
+    private: bool = False,
+    no_cache: bool = False,
+    no_store: bool = False,
+    must_revalidate: bool = False,
+    proxy_revalidate: bool = False,
+    immutable: bool = False,
+    stale_while_revalidate: int | None = None,
+    stale_if_error: int | None = None,
+) -> HeaderDecorator:
+    """Attach compile-time validated RFC 9111 Cache-Control directives to a route or controller."""
+    if public and private:
+        raise RouteValidationError("@CacheControl cannot combine `public=True` and `private=True`.")
+    if no_store and public:
+        raise RouteValidationError(
+            "@CacheControl cannot combine `no_store=True` and `public=True`."
+        )
+
+    valid_max_age = _validate_non_negative_seconds(max_age, "max_age")
+    valid_s_maxage = _validate_non_negative_seconds(s_maxage, "s_maxage")
+    valid_swr = _validate_non_negative_seconds(stale_while_revalidate, "stale_while_revalidate")
+    valid_sie = _validate_non_negative_seconds(stale_if_error, "stale_if_error")
+
+    parts: list[str] = []
+    if public:
+        parts.append("public")
+    if private:
+        parts.append("private")
+    if no_cache:
+        parts.append("no-cache")
+    if no_store:
+        parts.append("no-store")
+    if must_revalidate:
+        parts.append("must-revalidate")
+    if proxy_revalidate:
+        parts.append("proxy-revalidate")
+    if valid_max_age is not None:
+        parts.append(f"max-age={valid_max_age}")
+    if valid_s_maxage is not None:
+        parts.append(f"s-maxage={valid_s_maxage}")
+    if immutable:
+        parts.append("immutable")
+    if valid_swr is not None:
+        parts.append(f"stale-while-revalidate={valid_swr}")
+    if valid_sie is not None:
+        parts.append(f"stale-if-error={valid_sie}")
+
+    if not parts:
+        raise RouteValidationError("@CacheControl requires at least one directive.")
+
+    header_value = ", ".join(parts)
+    meta = CacheControlMetadata(
+        header_value=header_value,
+        header_bytes=header_value.encode("ascii"),
+    )
+
+    def decorator[TTarget: Callable[..., object]](target: TTarget) -> TTarget:
+        setattr(target, CACHE_CONTROL_META_ATTR, meta)
+        return target
+
+    return decorator
+
+
+def ResponseHeader(name: str, value: str) -> HeaderDecorator:
+    """Attach a compile-time validated static HTTP response header to a route or controller."""
+    raw_name = cast("object", name)
+    raw_value = cast("object", value)
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise RouteValidationError("@ResponseHeader name must be a non-empty string.")
+    if "\r" in raw_name or "\n" in raw_name or "\x00" in raw_name:
+        raise RouteValidationError("Invalid control character in @ResponseHeader name.")
+    normalized_name = raw_name.strip().lower()
+    if not _HEADER_NAME_RE.match(normalized_name):
+        raise RouteValidationError(f"Invalid HTTP header name {name!r} in @ResponseHeader.")
+
+    if not isinstance(raw_value, str):
+        raise RouteValidationError("@ResponseHeader value must be a string.")
+    if "\r" in raw_value or "\n" in raw_value or "\x00" in raw_value:
+        raise RouteValidationError(
+            f"Invalid control character in @ResponseHeader value for {normalized_name!r}."
+        )
+    try:
+        raw_value.encode("latin-1")
+    except UnicodeEncodeError as exc:
+        raise RouteValidationError(
+            f"@ResponseHeader value for {normalized_name!r} must be latin-1 encodable."
+        ) from exc
+
+    def decorator[TTarget: Callable[..., object]](target: TTarget) -> TTarget:
+        existing = get_response_header_metadata(target)
+        merged = ((normalized_name, raw_value), *existing)
+        setattr(target, RESPONSE_HEADER_META_ATTR, ResponseHeaderMetadata(headers=merged))
+        return target
+
+    return decorator
+
+
+def get_cache_control_metadata(obj: object) -> CacheControlMetadata | None:
+    """Return attached CacheControlMetadata from *obj*, or None."""
+    raw = getattr(obj, CACHE_CONTROL_META_ATTR, None)
+    return raw if isinstance(raw, CacheControlMetadata) else None
+
+
+def get_response_header_metadata(obj: object) -> tuple[tuple[str, str], ...]:
+    """Return attached @ResponseHeader entries from *obj*, or an empty tuple."""
+    raw = getattr(obj, RESPONSE_HEADER_META_ATTR, None)
+    if isinstance(raw, ResponseHeaderMetadata):
+        return raw.headers
+    return ()

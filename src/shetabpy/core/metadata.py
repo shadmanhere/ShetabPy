@@ -21,6 +21,9 @@ VERSION_META_ATTR = "__shetab_version_meta__"
 AUTH_META_ATTR = "__shetab_auth_meta__"
 PUBLIC_META_ATTR = "__shetab_public_meta__"
 MIDDLEWARE_META_ATTR = "__shetab_middleware_meta__"
+CACHE_CONTROL_META_ATTR = "__shetab_cache_control_meta__"
+RESPONSE_HEADER_META_ATTR = "__shetab_response_header_meta__"
+SERVER_CACHE_META_ATTR = "__shetab_server_cache_meta__"
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +51,38 @@ class MiddlewareMetadata:
     """Immutable middleware metadata attached by @UseMiddleware onto a route or controller."""
 
     middlewares: tuple[Callable[[HTTPHandler], HTTPHandler], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CacheControlMetadata:
+    """Immutable RFC 9111 Cache-Control header metadata attached by @CacheControl."""
+
+    header_value: str
+    header_bytes: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseHeaderMetadata:
+    """Immutable static response header metadata attached by @ResponseHeader."""
+
+    headers: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ServerCacheMetadata:
+    """Immutable server-side response/method caching metadata attached by @Cache."""
+
+    ttl: int | None = None
+    key: str | Callable[..., str] | None = None
+    vary: tuple[str, ...] = ()
+    namespace: str | None = None
+    condition: Callable[..., bool] | None = None
+
+
+def get_server_cache_metadata(obj: object) -> ServerCacheMetadata | None:
+    """Return attached ServerCacheMetadata from *obj*, or None."""
+    raw = getattr(obj, SERVER_CACHE_META_ATTR, None)
+    return raw if isinstance(raw, ServerCacheMetadata) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,3 +181,6 @@ class RouteDefinition:
     auth: AuthMetadata | None = None
     is_public: bool = False
     middlewares: tuple[Callable[[HTTPHandler], HTTPHandler], ...] = ()
+    cache_control: CacheControlMetadata | None = None
+    response_headers: tuple[tuple[bytes, bytes], ...] = ()
+    server_cache: ServerCacheMetadata | None = None

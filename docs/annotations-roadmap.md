@@ -134,33 +134,33 @@ src/shetabpy/
 
 ---
 
-### Phase 3 — Pluggable Env-Driven Caching (`@Cache`), HTTP Caching (`@CacheControl`) & Static Headers (`@ResponseHeader`)
+### Phase 3 — Pluggable Env-Driven Caching (`@Cache`), HTTP Caching (`@CacheControl`) & Static Headers (`@ResponseHeader`) *(Completed)*
 
 **Goal:** Deliver an env-switchable server-side cache (`filesystem` default for 500MB/1-vCPU VPS -> `redis` or any custom backend for Kubernetes with zero code changes) alongside zero-overhead, compile-time validated HTTP response headers across all rendering modes.
 
-- [ ] **Packaging & Env Config (`pyproject.toml`, `src/shetabpy/cache/interfaces.py`, `src/shetabpy/cache/factory.py`):**
+- [x] **Packaging & Env Config (`pyproject.toml`, `src/shetabpy/cache/interfaces.py`, `src/shetabpy/cache/factory.py`):**
   - Add optional `redis = ["redis>=5.2,<7"]` extra in `pyproject.toml` (core `dependencies` stay minimal; `filesystem` and `memory` backends use Python stdlib only).
   - Implement `CacheConfig(BaseSettings)` (`env_prefix="SHETAB_CACHE_"`: `backend="filesystem"`, `dir=".shetab/cache"`, `url=None`, `key_prefix="shetab:"`, `default_ttl=300`, `max_bytes=104_857_600`, `max_entries=10_000`, `socket_timeout=2.0`, `fail_open=True`).
   - Implement `CacheBackend` protocol (`get`, `set`, `delete`, `incr`, `clear`, `startup`, `shutdown`, `ping`) and `create_cache_backend(config)` supporting `"filesystem"`, `"memory"`, `"redis"`, `"noop"`, and arbitrary `"module.path:factory"` custom backends.
   - Wire `CacheBackend` lifecycle into `Shetab`'s `LifecycleManager` (`startup`/`shutdown`), auto-register it in `DIContainer` for `Inject[CacheBackend]`, and expose optional `/readyz` health integration.
-- [ ] **Built-in Backends (`src/shetabpy/cache/filesystem.py`, `memory.py`, `redis.py`):**
+- [x] **Built-in Backends (`src/shetabpy/cache/filesystem.py`, `memory.py`, `redis.py`):**
   - `FilesystemCacheBackend` (default): SHA-256 2-level sharded filenames (path-traversal proof), compact binary envelope with TTL header, atomic write via temp file + `os.replace` (Windows + POSIX safe across multi-worker processes), `asyncio.to_thread` non-blocking I/O, bounded `max_bytes` / `max_entries` eviction so a 500MB VPS never runs out of disk or RAM, plus atomic `incr(...)` counter support.
   - `InMemoryCacheBackend`: bounded LRU + TTL in-process store for unit tests and ephemeral single-worker workloads.
   - `RedisCacheBackend`: lazy-imported `redis.asyncio` client (raises clear `ConfigurationError` if `SHETAB_CACHE_BACKEND=redis` without `shetabpy[redis]`), atomic `INCR` + TTL script, and connection pool teardown on shutdown.
-- [ ] **`@Cache` Decorator & Single-Flight Protection (`src/shetabpy/cache/decorators.py`, `src/shetabpy/core/compiler.py`):**
+- [x] **`@Cache` Decorator & Single-Flight Protection (`src/shetabpy/cache/decorators.py`, `src/shetabpy/core/compiler.py`):**
   - Metadata-only `@Cache(ttl=None, *, key=None, vary=(), namespace=None, condition=None)` usable on route handlers (caches serialized response bytes/status/headers across JSON, HTML, Template, and React SSR) and `@Service` async methods.
   - Built-in single-flight stampede coalescing per cache key so burst traffic on a 1-vCPU VPS executes the origin once instead of `N` times.
   - `fail_open=True` resilience (logs warning and falls through to origin if Redis/disk transiently fails) + AOT `.shetab/compiled_app.py` parity.
-- [ ] **`@CacheControl` Decorator (`src/shetabpy/core/metadata.py`, `src/shetabpy/routing/decorators.py`):**
+- [x] **`@CacheControl` Decorator (`src/shetabpy/core/metadata.py`, `src/shetabpy/routing/decorators.py`):**
   - Support RFC 9111 directives: `max_age`, `s_maxage`, `public`, `private`, `no_cache`, `no_store`, `must_revalidate`, `proxy_revalidate`, `immutable`, `stale_while_revalidate`, `stale_if_error`.
   - Validate mutually exclusive/invalid configurations at decoration/compile time (e.g., `public=True` with `private=True`, negative durations, CR/LF injection) raising `RouteValidationError`.
   - Pre-encode the `b"cache-control"` header value bytes once at compile time.
-- [ ] **`@ResponseHeader` Decorator (`src/shetabpy/core/metadata.py`, `src/shetabpy/routing/decorators.py`):**
+- [x] **`@ResponseHeader` Decorator (`src/shetabpy/core/metadata.py`, `src/shetabpy/routing/decorators.py`):**
   - Stackable `@ResponseHeader(name: str, value: str)` usable on controllers and routes, validating header names/values against CR/LF/NUL injection at decoration time and pre-encoding `(name_bytes, value_bytes)`.
-- [ ] **Response Header Injection (`src/shetabpy/core/compiler.py`, `src/shetabpy/application.py`):**
+- [x] **Response Header Injection (`src/shetabpy/core/compiler.py`, `src/shetabpy/application.py`):**
   - Apply pre-encoded headers on `http.response.start` using `setdefault` semantics so explicit `Response` headers returned by a handler always take precedence.
   - Ensure consistent behavior across `"json"`, `"python"`, `"template"`, `"react"`, and `"ssg"` routes (including `HEAD` requests).
-- [ ] **Tests & `.env.example`:** Document `SHETAB_CACHE_*` in `.env.example`; add tests for `FilesystemCacheBackend` (atomic concurrent writes, TTL expiry, `max_bytes` eviction, multi-worker/process sharing, `incr`), `InMemoryCacheBackend`, `RedisCacheBackend` (mocked + clear missing-extra `ConfigurationError`), env-only backend switching (`SHETAB_CACHE_BACKEND=filesystem|memory|redis|noop|custom`), `Inject[CacheBackend]`, `@Cache` stampede coalescing & `fail_open`, verification that core Python-only apps never import `redis`, plus `@CacheControl` / `@ResponseHeader` directive serialization, invalid directive rejection, override precedence, multi-mode rendering + SSG compatibility, and AOT parity.
+- [x] **Tests & `.env.example`:** Document `SHETAB_CACHE_*` in `.env.example`; add tests for `FilesystemCacheBackend` (atomic concurrent writes, TTL expiry, `max_bytes` eviction, multi-worker/process sharing, `incr`), `InMemoryCacheBackend`, `RedisCacheBackend` (mocked + clear missing-extra `ConfigurationError`), env-only backend switching (`SHETAB_CACHE_BACKEND=filesystem|memory|redis|noop|custom`), `Inject[CacheBackend]`, `@Cache` stampede coalescing & `fail_open`, verification that core Python-only apps never import `redis`, plus `@CacheControl` / `@ResponseHeader` directive serialization, invalid directive rejection, override precedence, multi-mode rendering + SSG compatibility, and AOT parity.
 
 ---
 

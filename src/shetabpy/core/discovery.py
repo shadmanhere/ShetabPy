@@ -47,6 +47,9 @@ _SHETAB_DECORATOR_NAMES: frozenset[str] = frozenset(
         "Authorize",
         "Public",
         "UseMiddleware",
+        "Cache",
+        "CacheControl",
+        "ResponseHeader",
         "Service",
         "Provider",
     }
