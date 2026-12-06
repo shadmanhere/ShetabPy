@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from pydantic_core import to_json
 
+from shetabpy.cache import CacheBackend, CacheConfig, create_cache_backend
 from shetabpy.config import ShetabConfig
 from shetabpy.core.asgi import (
     ASGIHeader,
@@ -31,7 +32,7 @@ from shetabpy.core.asgi import (
 )
 from shetabpy.core.compiler import (
     CompiledApplication,
-    build_application_components,
+    build_application_bundle,
     compile_registry,
 )
 from shetabpy.core.context import (
@@ -45,7 +46,12 @@ from shetabpy.core.context import (
     set_request_context,
 )
 from shetabpy.core.discovery import discover_caller_module
-from shetabpy.core.lifecycle import LifecycleHook, LifecycleManager
+from shetabpy.core.lifecycle import (
+    LifecycleHook,
+    LifecycleManager,
+    sort_lifecycle_hooks,
+    validate_lifecycle_hook_signature,
+)
 from shetabpy.core.metadata import HTML_RENDER_MODES, RouteDefinition
 from shetabpy.di.container import DIContainer, OverrideHandle
 from shetabpy.exceptions import (
@@ -55,7 +61,13 @@ from shetabpy.exceptions import (
     LifecycleError,
     serialize_error,
 )
+from shetabpy.http.csrf import CSRFConfig, csrf_cookie_middleware
 from shetabpy.http.middleware import Middleware, build_middleware_chain
+from shetabpy.http.rate_limit import (
+    RateLimitBackend,
+    RateLimitConfig,
+    create_rate_limit_backend,
+)
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
 from shetabpy.http.security import (
@@ -79,6 +91,7 @@ from shetabpy.rendering.templates.engine import JinjaTemplateEngine, TemplateCon
 from shetabpy.rendering.types import RenderingConfig
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
+from shetabpy.storage import StorageBackend, StorageConfig, create_storage_backend
 
 ASGIExceptionHandler = Callable[[HTTPScope, Exception, Send], Awaitable[None]]
 RequestExceptionHandler = Callable[[Request, Exception], Awaitable[object] | object]
@@ -181,14 +194,25 @@ class Shetab:
         templates: TemplateConfig | None = None,
         react: ReactConfig | None = None,
         images: ImageConfig | None = None,
+        cache: CacheConfig | None = None,
+        cache_backend: CacheBackend | None = None,
+        rate_limit: RateLimitConfig | None = None,
+        rate_limit_backend: RateLimitBackend | None = None,
+        storage: StorageConfig | None = None,
+        storage_backend: StorageBackend | None = None,
+        csrf: CSRFConfig | None = None,
+        require_auth_by_default: bool | None = None,
+        startup_hooks: Sequence[LifecycleHook] | None = None,
+        shutdown_hooks: Sequence[LifecycleHook] | None = None,
         auto_discover: bool = True,
     ) -> None:
-        if config is None:
-            resolved_config = ShetabConfig(debug=debug) if debug is not None else ShetabConfig()
-        elif debug is not None:
-            resolved_config = config.model_copy(update={"debug": debug})
-        else:
-            resolved_config = config
+        base_cfg = ShetabConfig() if config is None else config
+        updates: dict[str, bool] = {}
+        if debug is not None:
+            updates["debug"] = debug
+        if require_auth_by_default is not None:
+            updates["require_auth_by_default"] = require_auth_by_default
+        resolved_config = base_cfg.model_copy(update=updates) if updates else base_cfg
 
         self.config: ShetabConfig = resolved_config
         self.logger: logging.Logger = configure_logging(
@@ -205,6 +229,12 @@ class Shetab:
         self._routers: list[Router] = list(routers or ())
         self._services: list[type[object]] = list(services or ())
         self._providers: list[Callable[..., object]] = list(providers or ())
+        self._startup_hooks: list[LifecycleHook] = list(startup_hooks or ())
+        self._shutdown_hooks: list[LifecycleHook] = list(shutdown_hooks or ())
+        for hook in (*self._startup_hooks, *self._shutdown_hooks):
+            validate_lifecycle_hook_signature(hook)
+        self._registered_startup_hook_ids: set[int] = set()
+        self._registered_shutdown_hook_ids: set[int] = set()
         self._scan_modules: tuple[str, ...] = tuple(scan or ())
         self._middlewares: list[Middleware] = list(middlewares or ())
         self._cors_config: CORSConfig | None = cors
@@ -224,6 +254,28 @@ class Shetab:
         self._templates_config: TemplateConfig | None = templates
         self._react_config: ReactConfig | None = react
         self._images_config: ImageConfig | None = images
+        self._cache_config: CacheConfig = cache if cache is not None else CacheConfig()
+        self._cache_backend: CacheBackend = (
+            cache_backend if cache_backend is not None else create_cache_backend(self._cache_config)
+        )
+        self._rate_limit_config: RateLimitConfig = (
+            rate_limit if rate_limit is not None else RateLimitConfig()
+        )
+        self._rate_limit_backend: RateLimitBackend = (
+            rate_limit_backend
+            if rate_limit_backend is not None
+            else create_rate_limit_backend(
+                self._rate_limit_config,
+                cache_backend=self._cache_backend,
+            )
+        )
+        self._storage_config: StorageConfig = storage if storage is not None else StorageConfig()
+        self._storage_backend: StorageBackend = (
+            storage_backend
+            if storage_backend is not None
+            else create_storage_backend(self._storage_config)
+        )
+        self._csrf_config: CSRFConfig | None = csrf
         self._react_pool: NodeSSRPool | None = None
         self._react_lifecycle_attached: bool = False
         self._compiled: CompiledApplication | None = None
@@ -232,6 +284,40 @@ class Shetab:
         self.container: DIContainer = container if container is not None else DIContainer()
         if self.container.graph.get(ShetabConfig) is None:
             self.container.graph.add_instance(ShetabConfig, self.config, replace=True)
+        if self.container.graph.get(CacheConfig) is None:
+            self.container.graph.add_instance(CacheConfig, self._cache_config, replace=True)
+        if self.container.graph.get(CacheBackend) is None:
+            self.container.graph.add_instance(CacheBackend, self._cache_backend, replace=True)
+        if self.container.graph.get(RateLimitConfig) is None:
+            self.container.graph.add_instance(
+                RateLimitConfig, self._rate_limit_config, replace=True
+            )
+        if self.container.graph.get(RateLimitBackend) is None:
+            self.container.graph.add_instance(
+                RateLimitBackend, self._rate_limit_backend, replace=True
+            )
+        if self.container.graph.get(StorageConfig) is None:
+            self.container.graph.add_instance(StorageConfig, self._storage_config, replace=True)
+        if self.container.graph.get(StorageBackend) is None:
+            self.container.graph.add_instance(StorageBackend, self._storage_backend, replace=True)
+
+        async def _cache_startup() -> None:
+            await self._cache_backend.startup()
+
+        async def _rl_startup() -> None:
+            await self._rate_limit_backend.startup()
+
+        async def _storage_startup() -> None:
+            await self._storage_backend.startup()
+
+        async def _storage_shutdown() -> None:
+            await self._storage_backend.shutdown()
+
+        async def _rl_shutdown() -> None:
+            await self._rate_limit_backend.shutdown()
+
+        async def _cache_shutdown() -> None:
+            await self._cache_backend.shutdown()
 
         async def _di_startup() -> None:
             await self.container.startup()
@@ -239,14 +325,26 @@ class Shetab:
         async def _di_shutdown() -> None:
             await self.container.shutdown()
 
+        self.lifecycle.on_startup(_cache_startup)
+        self.lifecycle.on_startup(_rl_startup)
+        self.lifecycle.on_startup(_storage_startup)
         self.lifecycle.on_startup(_di_startup)
         self.lifecycle.on_shutdown(_di_shutdown)
+        self.lifecycle.on_shutdown(_storage_shutdown)
+        self.lifecycle.on_shutdown(_rl_shutdown)
+        self.lifecycle.on_shutdown(_cache_shutdown)
 
         if http_handler is not None:
             self._http_handler: HTTPHandler = http_handler
+            self._sync_user_lifecycle_hooks()
         else:
             has_explicit_route_inputs = bool(
-                self._scan_modules or self._functions or self._controllers or self._routers
+                self._scan_modules
+                or self._functions
+                or self._controllers
+                or self._routers
+                or self._startup_hooks
+                or self._shutdown_hooks
             )
             if not has_explicit_route_inputs and auto_discover:
                 discovered = discover_caller_module()
@@ -259,15 +357,33 @@ class Shetab:
                 for prov in discovered.providers:
                     if prov not in self._providers:
                         self._providers.append(prov)
+                for s_hook in discovered.startup_hooks:
+                    if s_hook not in self._startup_hooks:
+                        self._startup_hooks.append(s_hook)
+                for sd_hook in discovered.shutdown_hooks:
+                    if sd_hook not in self._shutdown_hooks:
+                        self._shutdown_hooks.append(sd_hook)
             self._recompile_routes()
 
         self._pipeline: HTTPHandler = self._build_pipeline()
+
+    def _sync_user_lifecycle_hooks(self) -> None:
+        for hook in sort_lifecycle_hooks(self._startup_hooks, phase="startup"):
+            if id(hook) not in self._registered_startup_hook_ids:
+                self._registered_startup_hook_ids.add(id(hook))
+                self.lifecycle.on_startup(hook)
+        for hook in reversed(sort_lifecycle_hooks(self._shutdown_hooks, phase="shutdown")):
+            if id(hook) not in self._registered_shutdown_hook_ids:
+                self._registered_shutdown_hook_ids.add(id(hook))
+                self.lifecycle.on_shutdown(hook)
 
     def _build_pipeline(self) -> HTTPHandler:
         inner_chain: list[Middleware] = [
             body_size_limit_middleware(self.config.max_request_body_bytes),
             *self._middlewares,
         ]
+        if self._csrf_config is not None:
+            inner_chain.append(csrf_cookie_middleware(self._csrf_config))
         wrapped_handler = build_middleware_chain(self._http_handler, inner_chain)
         if self._cors_config is None and self._security_headers_config is None:
             return wrapped_handler
@@ -297,7 +413,7 @@ class Shetab:
         return current
 
     def _recompile_routes(self) -> None:
-        registry, di_graph = build_application_components(
+        bundle = build_application_bundle(
             scan=self._scan_modules,
             functions=self._functions,
             controllers=self._controllers,
@@ -306,7 +422,22 @@ class Shetab:
             providers=self._providers,
             config=self.config,
             react_config=self._react_config,
+            cache_config=self._cache_config,
+            cache_backend=self._cache_backend,
+            rate_limit_config=self._rate_limit_config,
+            rate_limit_backend=self._rate_limit_backend,
+            storage_config=self._storage_config,
+            storage_backend=self._storage_backend,
         )
+        registry = bundle.registry
+        di_graph = bundle.di_graph
+        for s_hook in bundle.startup_hooks:
+            if s_hook not in self._startup_hooks:
+                self._startup_hooks.append(s_hook)
+        for sd_hook in bundle.shutdown_hooks:
+            if sd_hook not in self._shutdown_hooks:
+                self._shutdown_hooks.append(sd_hook)
+        self._sync_user_lifecycle_hooks()
         self.container.graph = di_graph
         needs_template_engine = (
             self._templates_config is not None
@@ -374,9 +505,50 @@ class Shetab:
             render_registry=self._render_registry,
             static_mounts=self._static_mounts,
             images_config=self._images_config,
+            require_auth_by_default=self.config.require_auth_by_default,
+            cache_config=self._cache_config,
+            cache_backend=self._cache_backend,
+            rate_limit_config=self._rate_limit_config,
+            rate_limit_backend=self._rate_limit_backend,
+            csrf_config=self._csrf_config,
         )
         self._compiled = compiled
         self._http_handler = compiled.http_handler
+
+    @property
+    def cache_config(self) -> CacheConfig:
+        """Return the CacheConfig configured on this application."""
+        return self._cache_config
+
+    @property
+    def cache_backend(self) -> CacheBackend:
+        """Return the CacheBackend instance configured on this application."""
+        return self._cache_backend
+
+    @property
+    def rate_limit_config(self) -> RateLimitConfig:
+        """Return the RateLimitConfig configured on this application."""
+        return self._rate_limit_config
+
+    @property
+    def rate_limit_backend(self) -> RateLimitBackend:
+        """Return the RateLimitBackend instance configured on this application."""
+        return self._rate_limit_backend
+
+    @property
+    def storage_config(self) -> StorageConfig:
+        """Return the StorageConfig configured on this application."""
+        return self._storage_config
+
+    @property
+    def storage_backend(self) -> StorageBackend:
+        """Return the StorageBackend instance configured on this application."""
+        return self._storage_backend
+
+    @property
+    def csrf_config(self) -> CSRFConfig | None:
+        """Return the CSRFConfig configured on this application, if any."""
+        return self._csrf_config
 
     @property
     def registry(self) -> RouteRegistry | None:
@@ -486,9 +658,7 @@ class Shetab:
                 "Cannot call add_service() when a custom http_handler was explicitly provided."
             )
         if self.lifecycle.state == "running":
-            raise LifecycleError(
-                "Cannot modify DI services while the application is running."
-            )
+            raise LifecycleError("Cannot modify DI services while the application is running.")
         self._services.append(service_cls)
         self._recompile_routes()
         self._pipeline = self._build_pipeline()
@@ -501,9 +671,7 @@ class Shetab:
                 "Cannot call add_provider() when a custom http_handler was explicitly provided."
             )
         if self.lifecycle.state == "running":
-            raise LifecycleError(
-                "Cannot modify DI providers while the application is running."
-            )
+            raise LifecycleError("Cannot modify DI providers while the application is running.")
         self._providers.append(provider_fn)
         self._recompile_routes()
         self._pipeline = self._build_pipeline()
@@ -760,6 +928,7 @@ class Shetab:
             request_id=request_id,
             method=scope["method"],
             path=scope["path"],
+            trusted_proxies=self.config.trusted_proxies,
         )
         token = set_request_context(context)
         render_token = set_active_render_mode(self._render_registry.default_mode)

@@ -757,6 +757,7 @@ async def test_exception_group_unwrapping_in_request_dispatch() -> None:
     @GET("/tg-404")
     async def tg_404() -> dict[str, str]:
         async with asyncio.TaskGroup() as tg:
+
             async def fail() -> None:
                 raise HTTPException(404, "Missing item", error_code="item_missing")
 
@@ -766,6 +767,7 @@ async def test_exception_group_unwrapping_in_request_dispatch() -> None:
     @GET("/tg-domain")
     async def tg_domain() -> dict[str, str]:
         async with asyncio.TaskGroup() as tg:
+
             async def fail() -> None:
                 raise DomainError("bad state")
 
@@ -775,6 +777,7 @@ async def test_exception_group_unwrapping_in_request_dispatch() -> None:
     @GET("/tg-mixed")
     async def tg_mixed() -> dict[str, str]:
         async with asyncio.TaskGroup() as tg:
+
             async def fail_404() -> None:
                 raise HTTPException(404, "Not found")
 
@@ -788,6 +791,7 @@ async def test_exception_group_unwrapping_in_request_dispatch() -> None:
     @GET("/tg-disconnect")
     async def tg_disconnect() -> dict[str, str]:
         async with asyncio.TaskGroup() as tg:
+
             async def fail() -> None:
                 raise ClientDisconnect("gone")
 

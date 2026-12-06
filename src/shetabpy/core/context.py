@@ -56,6 +56,7 @@ class RequestContext:
     request_id: str
     method: str
     path: str
+    trusted_proxies: tuple[str, ...] = ()
 
 
 _current_request_context: ContextVar[RequestContext | None] = ContextVar(

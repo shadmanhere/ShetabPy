@@ -251,9 +251,7 @@ def test_react_bundler_emits_resilient_error_boundary_and_safe_props_parse(
     hydrate_tsx = (tmp_path / ".shetab" / ".vite-entries" / "hydrate_Home.tsx").read_text(
         encoding="utf-8"
     )
-    ssr_tsx = (tmp_path / ".shetab" / ".vite-entries" / "ssr-entry.tsx").read_text(
-        encoding="utf-8"
-    )
+    ssr_tsx = (tmp_path / ".shetab" / ".vite-entries" / "ssr-entry.tsx").read_text(encoding="utf-8")
     assert len(captured_cmds) == 2
     assert "componentDidCatch" in hydrate_tsx
     assert "fallback?" in hydrate_tsx

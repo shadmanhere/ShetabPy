@@ -55,6 +55,20 @@ VERSION_NOTES: dict[str, tuple[str, ...]] = {
             "`shetabpy build --ssg`)."
         ),
         (
+            "Declarative annotations (`@Version`, `Query(alias=...)`, `include_in_schema`, "
+            "`responses`, `@Authorize`, `@Public`, `@UseMiddleware`, `@CacheControl`, "
+            "`@ResponseHeader`, `@Csrf`/`@CsrfExempt`, `@OnBoot`/`@OnShutdown`)."
+        ),
+        (
+            "Zero-code env scaling: `@Cache` (`SHETAB_CACHE_*`, optional `[redis]`), "
+            "`@RateLimit` (`SHETAB_RATE_LIMIT_*`, `Request.client_ip`), and streaming "
+            "`UploadedFile` + `StorageBackend` (`SHETAB_STORAGE_*`, `[s3]` for S3/R2/MinIO)."
+        ),
+        (
+            "Optional `[db]` `@Transactional` decorator wrapping `Inject[AsyncSession]` handlers "
+            "and `@Service` async methods."
+        ),
+        (
             "CLI scaffolding (`shetabpy new` sample `items` module + `.env.example`, "
             "`shetabpy g module|controller|service|repository|model`, "
             "`shetabpy skills status|update`)."
@@ -212,6 +226,7 @@ Load these on demand when working in a specific subsystem:
 - [Database & Alembic](./references/database-and-alembic.md)
 - [Configuration, AOT Build & Deployment](./references/config-and-deployment.md)
 - [Multi-Mode Rendering & Images](./references/multi-mode-rendering.md)
+- [Annotations, Caching, Rate Limiting & Storage](./references/annotations-and-scaling.md)
 """
 
 
@@ -223,6 +238,10 @@ def _render_routing_and_di_ref(version: str) -> str:
 - HTTP method decorators: `@GET`, `@POST`, `@PUT`, `@PATCH`, `@DELETE`, and `@route`.
 - Group related endpoints with `@Controller("/prefix", tags=("tag",))` or `Router(prefix=...)`.
 - Path parameters must use scalar types (`str`, `int`, `float`, `bool`, `UUID`).
+- Use `@Version("v1")` or `version=` on `@Controller`, `Router`, and routes for `/v1/...`
+  versioning.
+- Use `include_in_schema=False` and `responses={{404: ErrorResponse}}` on route/controller/router
+  kwargs.
 - Request bodies use Pydantic `BaseModel` subclasses.
 
 ```python
@@ -269,7 +288,8 @@ def _render_http_and_security_ref(version: str) -> str:
 
 ## Typed Parameter Bindings
 
-- `Header`, `Cookie`, and `Form` work via `typing.Annotated`:
+- `Query(alias=...)`, `Header`, `Cookie`, `Form`, and `UploadedFile` / `File(...)` work via
+  `typing.Annotated`:
 
 ```python
 from typing import Annotated
@@ -286,7 +306,11 @@ async def whoami(
     return {{"path": request.path, "trace": x_trace, "session": session_id}}
 ```
 
-- For form submissions, bind a Pydantic `BaseModel` with `Annotated[MyForm, Form()]`.
+- For form submissions, bind a Pydantic `BaseModel` with `Annotated[MyForm, Form()]` or scalar
+  fields with `Annotated[str, Form()]`.
+- For streaming multipart uploads, bind `file: UploadedFile`, `files: list[UploadedFile]`, or
+  `Annotated[UploadedFile, File(max_bytes=..., allowed_types=...)]` and save via
+  `await file.save(storage)` (`storage: Inject[StorageBackend]`).
 
 ## Responses
 
@@ -300,8 +324,11 @@ async def whoami(
   inside `.shetab/compiled_app.py`.
 - `body_size_limit_middleware(config.max_request_body_bytes)` enforces
   `SHETAB_MAX_REQUEST_BODY_BYTES` with streaming size checks (HTTP 413 on overflow).
-- Authentication hooks: implement `AuthBackend`, attach `auth_middleware(backend)`, and protect
-  handlers with `require_auth` / `get_auth_identity()`.
+- Authentication & authorization: implement `AuthBackend`, attach `auth_middleware(backend)`,
+  and annotate routes or `@Controller` classes with `@Authorize(scopes=...)` and `@Public`.
+- Per-route/controller middleware: `@UseMiddleware(...)` or `middlewares=` kwargs.
+- Traffic & CSRF protection: `@RateLimit(requests, window_seconds)`, `Request.client_ip` with
+  `trusted_proxies`, and `@Csrf` / `@CsrfExempt` with `CSRFConfig`.
 """
 
 
@@ -338,6 +365,8 @@ db, db_providers = create_sqlalchemy_providers(DatabaseConfig())
 - Pass `providers=[*db_providers]` to `Shetab(...)` or expose `@Provider` functions.
 - Inject `AsyncSession` (`Inject[AsyncSession]`) into repositories/services; `Scope.REQUEST` handles
   rollback on exceptions and deterministic session close.
+- Wrap async route handlers or `@Service` async methods with `@Transactional` (imported from
+  `shetabpy.database`) to automatically run inside `async with transaction(session):`.
 - Project ORM rows to Pydantic DTOs via `map_model(OutDTO, row)` / `map_models(OutDTO, rows)`.
 - Programmatic migrations: `build_alembic_config`, `render_alembic_env_template`, `upgrade_head`,
   and `downgrade` from `shetabpy.database`.
@@ -366,7 +395,8 @@ def _render_config_and_deployment_ref(version: str) -> str:
 - Persistent workers: `shetabpy start --workers 2` uses `PersistentWorkerAdapter` + Uvicorn.
 - Serverless / cold-start: `EphemeralAdapter(app)` runs the exact same compiled artifact.
 - Health & graceful shutdown: use `HealthRegistry`, `create_health_router(...)` (`/healthz`,
-  `/readyz`), and `ShutdownController` (`shutdown_controller.middleware()` + `drain(timeout)`).
+  `/readyz`), `ShutdownController` (`shutdown_controller.middleware()` + `drain(timeout)`), and
+  `@OnBoot(order=0)` / `@OnShutdown(order=0)` module-level lifecycle hooks.
 """
 
 
@@ -412,6 +442,31 @@ and unhandled `500` responses while preserving CORS and security headers.
 """
 
 
+def _render_annotations_and_scaling_ref(version: str) -> str:
+    return f"""# Annotations, Caching, Rate Limiting & Storage (ShetabPy v{version})
+
+## Declarative Route & Controller Annotations
+
+- `@Version("v1")` / `version=`, `include_in_schema=`, `responses={{...}}`, `Query(alias=...)`.
+- `@Authorize(scopes=...)` / `@Public` (auto-generates OpenAPI `securitySchemes` + `security`).
+- `@UseMiddleware(...)` and `middlewares=` (composed once at compile time).
+- `@CacheControl(...)` (validated RFC 9111 directives) and stackable `@ResponseHeader(k, v)`.
+- `@OnBoot(order=0)` / `@OnShutdown(order=0)` (auto-discovered deterministic lifecycle hooks).
+
+## Zero-Code Env Scaling (`VPS -> Kubernetes / S3 / R2`)
+
+- **Server Cache (`@Cache`, `SHETAB_CACHE_*`):** Defaults to `filesystem` (atomic, 2-level sharded,
+  bounded LRU); switch via `.env` to `memory`, `redis` (`shetabpy[redis]`), `noop`, or
+  `pkg.mod:factory`. Inject via `Inject[CacheBackend]`.
+- **Rate Limiting (`@RateLimit`, `SHETAB_RATE_LIMIT_*`):** Defaults to `cache` (isolated
+  `shetab:rl:` prefix); switch to `memory`, `filesystem`, `redis`, `noop`, or
+  `SHETAB_RATE_LIMIT_ENABLED=false`. Uses `Request.client_ip` with explicit `trusted_proxies`.
+- **File Storage (`UploadedFile`, `SHETAB_STORAGE_*`):** Defaults to `filesystem` (atomic,
+  path-traversal proof); switch via `.env` to `memory`, `s3` (`shetabpy[s3]` for AWS S3,
+  Cloudflare R2, MinIO, IRSA), or `pkg.mod:factory`. Inject via `Inject[StorageBackend]`.
+"""
+
+
 def build_skill_files(version: str = __version__) -> dict[str, str]:
     """Build all versioned ShetabPy skill files keyed by relative path under skills_dir."""
     return {
@@ -421,6 +476,9 @@ def build_skill_files(version: str = __version__) -> dict[str, str]:
         "shetabpy/references/database-and-alembic.md": _render_database_and_alembic_ref(version),
         "shetabpy/references/config-and-deployment.md": _render_config_and_deployment_ref(version),
         "shetabpy/references/multi-mode-rendering.md": _render_multi_mode_rendering_ref(version),
+        "shetabpy/references/annotations-and-scaling.md": _render_annotations_and_scaling_ref(
+            version
+        ),
     }
 
 

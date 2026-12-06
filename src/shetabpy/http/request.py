@@ -2,15 +2,128 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import ipaddress
+from collections.abc import Mapping, Sequence
 from typing import cast
 from urllib.parse import parse_qs
 
 from pydantic_core import from_json
 
 from shetabpy.core.asgi import HTTPScope, Receive
+from shetabpy.core.context import get_request_context
 from shetabpy.exceptions import ClientDisconnect, HTTPException
 from shetabpy.http.headers import Headers, parse_cookies
+from shetabpy.http.multipart import MultipartFormData, parse_multipart_stream
+
+
+def _parse_trusted_networks(
+    trusted_proxies: Sequence[str],
+) -> tuple[bool, tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]]:
+    allow_all = False
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw in trusted_proxies:
+        entry = raw.strip()
+        if not entry:
+            continue
+        if entry == "*":
+            allow_all = True
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            continue
+    return (allow_all, tuple(networks))
+
+
+def _ip_in_networks(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> bool:
+    return any(ip_obj in net for net in networks)
+
+
+def _extract_forwarded_for_hops(header_value: str) -> list[str]:
+    hops: list[str] = []
+    for elem in header_value.split(","):
+        for directive in elem.split(";"):
+            part = directive.strip()
+            if not part.lower().startswith("for="):
+                continue
+            raw_for = part[4:].strip()
+            if len(raw_for) >= 2 and raw_for[0] == '"' and raw_for[-1] == '"':
+                raw_for = raw_for[1:-1].strip()
+            if raw_for.startswith("["):
+                bracket_end = raw_for.find("]")
+                if bracket_end != -1:
+                    raw_for = raw_for[1:bracket_end]
+            elif "." in raw_for and ":" in raw_for:
+                raw_for = raw_for.split(":", 1)[0]
+            if raw_for:
+                hops.append(raw_for)
+    return hops
+
+
+def resolve_client_ip(
+    scope: HTTPScope,
+    headers: Headers,
+    trusted_proxies: Sequence[str] = (),
+) -> str | None:
+    """Resolve client IP safely, trusting X-Forwarded-For / Forwarded only from trusted peers."""
+    client = scope.get("client")
+    peer_ip = client[0] if client is not None and client[0] else None
+    if peer_ip is None:
+        return None
+    if not trusted_proxies:
+        return peer_ip
+
+    allow_all, networks = _parse_trusted_networks(trusted_proxies)
+    try:
+        peer_addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        if not allow_all:
+            return peer_ip
+        peer_addr = None
+
+    if not allow_all and (peer_addr is None or not _ip_in_networks(peer_addr, networks)):
+        return peer_ip
+
+    xff = headers.get("x-forwarded-for")
+    raw_hops: list[str] = []
+    if xff:
+        raw_hops = [item.strip() for item in xff.split(",") if item.strip()]
+    else:
+        fwd = headers.get("forwarded")
+        if fwd:
+            raw_hops = _extract_forwarded_for_hops(fwd)
+
+    if not raw_hops:
+        return peer_ip
+
+    if allow_all and not networks:
+        for candidate in raw_hops:
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                continue
+        return peer_ip
+
+    leftmost_valid: str | None = None
+    for candidate in raw_hops:
+        try:
+            leftmost_valid = str(ipaddress.ip_address(candidate))
+            break
+        except ValueError:
+            continue
+
+    for candidate in reversed(raw_hops):
+        try:
+            ip_obj = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if not _ip_in_networks(ip_obj, networks):
+            return str(ip_obj)
+
+    return leftmost_valid if leftmost_valid is not None else peer_ip
 
 
 class Request:
@@ -26,6 +139,7 @@ class Request:
         "_receive",
         "_scope",
         "_state",
+        "_trusted_proxies",
     )
 
     def __init__(
@@ -35,11 +149,15 @@ class Request:
         *,
         path_params: Mapping[str, str] | None = None,
         max_body_bytes: int = 1_048_576,
+        trusted_proxies: Sequence[str] | None = None,
     ) -> None:
         self._scope: HTTPScope = scope
         self._receive: Receive = receive
         self._path_params: dict[str, str] = dict(path_params) if path_params is not None else {}
         self._max_body_bytes: int = max_body_bytes
+        self._trusted_proxies: tuple[str, ...] | None = (
+            tuple(trusted_proxies) if trusted_proxies is not None else None
+        )
         self._headers: Headers | None = None
         self._query_multi: dict[str, list[str]] | None = None
         self._cookies: dict[str, str] | None = None
@@ -75,6 +193,15 @@ class Request:
     def client(self) -> tuple[str, int] | None:
         """Return the client (host, port) tuple if supplied by the server."""
         return self._scope.get("client")
+
+    @property
+    def client_ip(self) -> str | None:
+        """Return the effective client IP, honoring forwarded headers only from trusted proxies."""
+        proxies = self._trusted_proxies
+        if proxies is None:
+            ctx = get_request_context()
+            proxies = ctx.trusted_proxies if ctx is not None else ()
+        return resolve_client_ip(self._scope, self.headers, proxies)
 
     @property
     def path_params(self) -> dict[str, str]:
@@ -193,3 +320,20 @@ class Request:
         """Parse an application/x-www-form-urlencoded body (last value wins)."""
         multi = await self.form_multi()
         return {key: values[-1] for key, values in multi.items() if values}
+
+    async def multipart(
+        self,
+        *,
+        max_parts: int = 1000,
+        max_part_header_bytes: int = 16_384,
+        spool_threshold: int = 1_048_576,
+    ) -> MultipartFormData:
+        """Stream and parse a multipart/form-data body into fields and UploadedFile objects."""
+        return await parse_multipart_stream(
+            self.headers.get("content-type", ""),
+            self._receive,
+            max_body_bytes=self._max_body_bytes,
+            max_parts=max_parts,
+            max_part_header_bytes=max_part_header_bytes,
+            spool_threshold=spool_threshold,
+        )

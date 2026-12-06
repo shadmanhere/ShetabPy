@@ -24,10 +24,13 @@ ShetabPy is an open-source Python framework by Desi Script, inspired by the deve
   - Build-time detection of missing providers, duplicates, dependency cycles, and direct/transitive captive dependencies (`APPLICATION -> REQUEST`).
   - AOT inlining of non-generator DI subgraphs directly into compiled route handlers (with automatic fallback to `RequestScope` for test `app.override()` and generator teardown).
 - **Explicit Security & HTTP Abstractions:**
-  - Lightweight `Request`, `JSONResponse`, `PlainTextResponse`, `HTMLResponse`, `RedirectResponse`, and `StreamingResponse` (including async & sync generators).
-  - Typed `Header`, `Cookie`, and `Form` parameter bindings, strict `CORSConfig`, defensive `SecurityHeadersConfig` (`nosniff`, `DENY`, `Referrer-Policy`), streaming `body_size_limit_middleware`, and `AuthBackend` / `require_auth` hooks.
+  - Lightweight `Request` (including trusted-proxy `Request.client_ip`), `JSONResponse`, `PlainTextResponse`, `HTMLResponse`, `RedirectResponse`, and `StreamingResponse` (including async & sync generators).
+  - Typed `Query(alias=...)`, `Header`, `Cookie`, `Form`, and streaming `UploadedFile` / `File(...)` parameter bindings, strict `CORSConfig`, defensive `SecurityHeadersConfig`, streaming `body_size_limit_middleware`, `@Csrf` / `@CsrfExempt`, `@RateLimit`, and `AuthBackend` / `@Authorize` / `@Public`.
+- **Declarative Annotations & Zero-Code Env Scaling ([Guide](docs/annotations.md)):**
+  - API versioning (`@Version` / `version=`), `include_in_schema=`, `responses=`, `@UseMiddleware`, pre-encoded HTTP `@CacheControl` and `@ResponseHeader`, plus `@OnBoot` / `@OnShutdown` lifecycle hooks—all compiled with full AOT parity.
+  - Env-switchable server-side `@Cache` (`SHETAB_CACHE_BACKEND=filesystem|memory|redis|noop`), `@RateLimit` (`SHETAB_RATE_LIMIT_*`), and `StorageBackend` (`SHETAB_STORAGE_BACKEND=filesystem|memory|s3`) scaling cleanly from a single VPS to Kubernetes, Redis (`[redis]`), AWS S3, Cloudflare R2, or MinIO (`[s3]`).
 - **Async Database & Migrations (Optional `[db]` Extra):**
-  - Explicit `DatabaseConfig`, `SQLAlchemyDatabase` engine/session lifecycle with `NullPool` support for ephemeral/SQLite workloads, `create_sqlalchemy_providers`, `transaction()` savepoint context manager, and programmatic Alembic helpers.
+  - Explicit `DatabaseConfig`, `SQLAlchemyDatabase` engine/session lifecycle with `NullPool` support for ephemeral/SQLite workloads, `create_sqlalchemy_providers`, `transaction()` savepoint context manager, `@Transactional` decorator, and programmatic Alembic helpers.
 - **TypeScript & Static OpenAPI 3.1 Generation:**
   - Generates TypeScript interfaces, enums, union/literal types, and typed `ApiRoutes` contracts plus static OpenAPI 3.1 JSON (including `text/html` route schemas) at build time with no runtime endpoint overhead.
 - **Unified Multi-Mode Rendering ([Guide](docs/rendering.md)):**
@@ -100,7 +103,7 @@ uv add "git+https://github.com/shadmanhere/ShetabPy.git"
 
 # Optional SQLAlchemy async + Alembic database helpers
 uv add "shetabpy[db] @ git+https://github.com/shadmanhere/ShetabPy.git@main"
-# Optional extras: [db], [templates], [images]
+# Optional extras: [db], [redis], [s3], [templates], [images]
 ```
 
 ### Updating & Migrating to PyPI Later
@@ -213,6 +216,7 @@ See the runnable examples included in the repository:
 | [examples/di_app.py](examples/di_app.py) | `APPLICATION`, `REQUEST`, and `TRANSIENT` DI with generator teardown |
 | [examples/http_security_app.py](examples/http_security_app.py) | `Request`, `Header`, `Cookie`, `Form`, `StreamingResponse`, CORS & security headers |
 | [examples/database_app.py](examples/database_app.py) | Async SQLAlchemy + `transaction()` + DI integration |
+| [examples/annotations_app.py](examples/annotations_app.py) | `@Version`, `@Authorize`/`@Public`, `@Cache`, `@CacheControl`, `@RateLimit`, `@Csrf`, `UploadedFile` + `StorageBackend`, `@Transactional`, `@OnBoot`/`@OnShutdown` |
 | [examples/multi_mode_app/app.py](examples/multi_mode_app/app.py) | Combined Python HTML, Jinja2, SSG, React SSR + Router + `<Image />`, `/_shetab/image`, and JSON API |
 | [examples/production_app.py](examples/production_app.py) | `HealthRegistry` (`/healthz`, `/readyz`), `ShutdownController`, JSON logs, DI |
 | [examples/docker/Dockerfile](examples/docker/Dockerfile) | Multi-stage `uv` container building `.shetab/compiled_app.py` |

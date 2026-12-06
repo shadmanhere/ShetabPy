@@ -6,9 +6,13 @@ import inspect
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from types import TracebackType
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
 
+from shetabpy.core.metadata import get_transactional_metadata, is_async_session_token
 from shetabpy.di.providers import ProviderSpec, inspect_service, token_label
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 from shetabpy.di.resolver import DependencyGraph
 from shetabpy.di.scopes import Scope
 from shetabpy.exceptions import DIError, MissingProviderError
@@ -237,8 +241,54 @@ class DIContainer:
             kwargs[dep.name] = await self.resolve(dep.token, request_scope=request_scope)
 
         if spec.kind == "class":
+            from shetabpy.cache.decorators import (
+                get_server_cache_metadata,
+                wrap_service_cached_methods,
+            )
+            from shetabpy.cache.interfaces import CacheBackend, CacheConfig
+
             cls = cast("Callable[..., object]", spec.target)
-            return cls(**kwargs)
+            instance = cls(**kwargs)
+            if not isinstance(instance, CacheBackend) and any(
+                get_server_cache_metadata(v) is not None
+                for v in type(instance).__dict__.values()
+                if callable(v)
+            ):
+                backend_spec = self.graph.get(CacheBackend)
+                if backend_spec is not None:
+                    cache_backend = cast(
+                        "CacheBackend",
+                        await self.resolve(CacheBackend, request_scope=request_scope),
+                    )
+                    cfg_spec = self.graph.get(CacheConfig)
+                    cache_config = (
+                        cast(
+                            "CacheConfig",
+                            await self.resolve(CacheConfig, request_scope=request_scope),
+                        )
+                        if cfg_spec is not None
+                        else CacheConfig()
+                    )
+                    wrap_service_cached_methods(instance, cache_backend, cache_config)
+            if any(
+                get_transactional_metadata(v) is not None
+                for v in type(instance).__dict__.values()
+                if callable(v)
+            ):
+                tx_session: object | None = None
+                for dep in spec.dependencies:
+                    if is_async_session_token(dep.token):
+                        tx_session = kwargs.get(dep.name)
+                        break
+                if tx_session is None:
+                    raise DIError(
+                        f"@Transactional service {spec.target_qualname!r} requires an "
+                        "Inject[AsyncSession] constructor dependency."
+                    )
+                from shetabpy.database.transactions import wrap_service_transactional_methods
+
+                wrap_service_transactional_methods(instance, cast("AsyncSession", tx_session))
+            return instance
 
         if spec.kind == "sync_factory":
             fn = cast("Callable[..., object]", spec.target)

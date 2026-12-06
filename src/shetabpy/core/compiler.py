@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from types import NoneType, UnionType
-from typing import Union, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Union, cast, get_args, get_origin
 from urllib.parse import parse_qs
 from uuid import UUID
 
@@ -17,6 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from shetabpy.config import ShetabConfig
 from shetabpy.core.asgi import (
+    ASGIHeader,
     HTTPHandler,
     HTTPScope,
     Receive,
@@ -33,11 +35,18 @@ from shetabpy.core.discovery import (
     load_pyproject_react_config,
     load_pyproject_templates_config,
 )
+from shetabpy.core.lifecycle import LifecycleHook, sort_lifecycle_hooks
 from shetabpy.core.metadata import (
     HTML_RENDER_MODES,
+    AuthMetadata,
     ParamSpec,
+    RateLimitMetadata,
     RenderMode,
     RouteDefinition,
+    ServerCacheMetadata,
+    get_rate_limit_metadata,
+    get_server_cache_metadata,
+    get_transactional_metadata,
 )
 from shetabpy.di.container import UNSET, DIContainer
 from shetabpy.di.providers import token_label
@@ -52,8 +61,11 @@ from shetabpy.exceptions import (
     validation_http_exception,
 )
 from shetabpy.http.headers import Headers, parse_cookies
+from shetabpy.http.middleware import Middleware, build_middleware_chain, get_middleware_metadata
+from shetabpy.http.multipart import MultipartFormData, bind_file_param, parse_multipart_stream
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
+from shetabpy.http.security import require_auth
 from shetabpy.rendering.html import SafeHTML, dispatch_python_html_result
 from shetabpy.rendering.images import (
     ImageConfig,
@@ -85,17 +97,182 @@ from shetabpy.rendering.templates.compiler import (
 )
 from shetabpy.rendering.templates.engine import TemplateConfig
 from shetabpy.rendering.types import RenderEngine, RenderResult
+from shetabpy.routing.decorators import get_controller_metadata, get_route_metadata
 from shetabpy.routing.matching import RouteMatcher
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
 from shetabpy.typescript.generator import render_typescript_definitions
 from shetabpy.typescript.schemas import render_openapi_json
 
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from shetabpy.cache import CacheBackend, CacheConfig
+    from shetabpy.http.csrf import CSRFConfig
+    from shetabpy.http.rate_limit import RateLimitBackend, RateLimitConfig
+    from shetabpy.storage import StorageBackend, StorageConfig
+
 _TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "f", "no", "n", "off"})
 _EMPTY_PATH_PARAMS: dict[str, str] = {}
 
 _CompiledDispatchFn = Callable[[HTTPScope, Receive, Send, dict[str, str]], Awaitable[None]]
+
+_current_route_path_params: ContextVar[dict[str, str] | None] = ContextVar(
+    "shetab_route_path_params",
+    default=None,
+)
+
+
+def wrap_route_handler_with_middlewares(
+    route_handler: _CompiledDispatchFn,
+    middlewares: Sequence[Middleware],
+    *,
+    render_mode: RenderMode | None = None,
+    set_render_mode: bool = False,
+) -> _CompiledDispatchFn:
+    """Pre-compose route/controller ASGI middlewares once at compile time."""
+    if not middlewares:
+        return route_handler
+
+    async def _inner_asgi(scope: HTTPScope, receive: Receive, send: Send) -> None:
+        params = _current_route_path_params.get()
+        await route_handler(scope, receive, send, params if params is not None else {})
+
+    wrapped_asgi = build_middleware_chain(_inner_asgi, middlewares)
+
+    async def _dispatched(
+        scope: HTTPScope,
+        receive: Receive,
+        send: Send,
+        path_params: dict[str, str],
+    ) -> None:
+        if set_render_mode:
+            set_active_render_mode(render_mode)
+        token = _current_route_path_params.set(path_params)
+        try:
+            await wrapped_asgi(scope, receive, send)
+        finally:
+            _current_route_path_params.reset(token)
+
+    return _dispatched
+
+
+def resolve_route_middlewares_from_targets(
+    target: Callable[..., object],
+    *,
+    is_controller: bool = False,
+    method_name: str | None = None,
+    route_method: str | None = None,
+    route_path: str | None = None,
+) -> tuple[Middleware, ...]:
+    """Resolve compile-time route/controller middlewares from imported targets."""
+    resolved: list[Middleware] = []
+    raw_handler = target
+    if is_controller:
+        resolved.extend(get_middleware_metadata(target))
+        ctrl_meta = get_controller_metadata(target)
+        if ctrl_meta is not None:
+            resolved.extend(ctrl_meta.middlewares)
+        if method_name is not None:
+            raw_handler = cast("Callable[..., object]", target.__dict__[method_name])
+    resolved.extend(get_middleware_metadata(raw_handler))
+    metas = get_route_metadata(raw_handler)
+    if route_method is not None and route_path is not None:
+        for meta in metas:
+            if meta.method == route_method and meta.path == route_path:
+                resolved.extend(meta.middlewares)
+                break
+    elif metas:
+        resolved.extend(metas[0].middlewares)
+    return tuple(resolved)
+
+
+def wrap_send_with_default_headers(
+    send: Send,
+    default_headers: tuple[ASGIHeader, ...],
+) -> Send:
+    """Wrap an ASGI Send callable to apply default response headers (handler headers win)."""
+    if not default_headers:
+        return send
+
+    async def _wrapped_send(message: dict[str, object]) -> None:
+        if message.get("type") == "http.response.start":
+            raw_headers = message.get("headers")
+            existing: list[ASGIHeader] = (
+                list(cast("Iterable[ASGIHeader]", raw_headers)) if raw_headers is not None else []
+            )
+            present_names = {k.lower() for k, _ in existing}
+            missing = [(k, v) for k, v in default_headers if k.lower() not in present_names]
+            if missing:
+                updated = dict(message)
+                updated["headers"] = [*existing, *missing]
+                await send(updated)
+                return
+        await send(message)
+
+    return _wrapped_send
+
+
+def wrap_route_handler_with_auth(
+    route_handler: _CompiledDispatchFn,
+    scopes: tuple[str, ...],
+    *,
+    www_authenticate: str = "Bearer",
+    render_mode: RenderMode | None = None,
+    set_render_mode: bool = False,
+) -> _CompiledDispatchFn:
+    """Enforce route authorization before entering response cache or inner dispatch."""
+
+    async def _auth_wrapped(
+        scope: HTTPScope,
+        receive: Receive,
+        send: Send,
+        path_params: dict[str, str],
+    ) -> None:
+        if set_render_mode:
+            set_active_render_mode(render_mode)
+        require_auth(scopes, www_authenticate=www_authenticate)
+        await route_handler(scope, receive, send, path_params)
+
+    return _auth_wrapped
+
+
+def resolve_server_cache_metadata_from_target(
+    target: object,
+    *,
+    is_controller: bool = False,
+    method_name: str | None = None,
+) -> ServerCacheMetadata:
+    """Resolve compile-time ServerCacheMetadata from an imported AOT handler or controller."""
+    raw_handler = target
+    if is_controller and method_name is not None:
+        raw_handler = cast("type[object]", target).__dict__[method_name]
+    meta = get_server_cache_metadata(raw_handler)
+    if meta is None:
+        raise CompilationError(f"Expected @Cache metadata on AOT target {raw_handler!r}.")
+    return meta
+
+
+def resolve_rate_limit_metadata_from_target(
+    target: object,
+    *,
+    is_controller: bool = False,
+    method_name: str | None = None,
+) -> tuple[RateLimitMetadata, ...]:
+    """Resolve compile-time RateLimitMetadata from an imported AOT handler or controller."""
+    raw_handler = target
+    if is_controller:
+        ctrl_rules = get_rate_limit_metadata(target)
+        if method_name is not None:
+            raw_handler = cast("type[object]", target).__dict__[method_name]
+        method_rules = get_rate_limit_metadata(raw_handler)
+        resolved = method_rules if method_rules else ctrl_rules
+    else:
+        resolved = get_rate_limit_metadata(raw_handler)
+    if not resolved:
+        raise CompilationError(f"Expected @RateLimit metadata on AOT target {raw_handler!r}.")
+    return resolved
 
 
 def coerce_bool(raw: str, param_name: str, *, location: str = "param") -> bool:
@@ -196,6 +373,26 @@ async def read_form_body(
     return await Request(scope, receive, max_body_bytes=max_bytes).form()
 
 
+async def parse_route_multipart(
+    scope: HTTPScope,
+    receive: Receive,
+    *,
+    max_body_bytes: int = 1_048_576,
+    allow_urlencoded: bool = False,
+) -> MultipartFormData:
+    """Parse multipart/form-data (or urlencoded fallback when all file params are optional)."""
+    content_type = parse_header_map(scope).get("content-type", "")
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if allow_urlencoded and media_type == "application/x-www-form-urlencoded":
+        fields = await Request(scope, receive, max_body_bytes=max_body_bytes).form_multi()
+        return MultipartFormData(fields=fields, files={})
+    return await parse_multipart_stream(
+        content_type,
+        receive,
+        max_body_bytes=max_body_bytes,
+    )
+
+
 async def read_request_body(receive: Receive, *, max_bytes: int = 1_048_576) -> bytes:
     """Read an ASGI HTTP request body while enforcing *max_bytes*."""
     chunks: list[bytes] = []
@@ -284,14 +481,69 @@ def build_di_graph(
     services: Sequence[type[object]] = (),
     providers: Sequence[Callable[..., object]] = (),
     config: ShetabConfig | None = None,
+    cache_config: CacheConfig | None = None,
+    cache_backend: CacheBackend | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    rate_limit_backend: RateLimitBackend | None = None,
+    storage_config: StorageConfig | None = None,
+    storage_backend: StorageBackend | None = None,
     existing_graph: DependencyGraph | None = None,
     discovered: DiscoveryResult | None = None,
 ) -> DependencyGraph:
     """Discover, register, and validate the DependencyGraph for *registry*."""
+    from shetabpy.cache import CacheBackend, CacheConfig, create_cache_backend
+    from shetabpy.http.rate_limit import (
+        RateLimitBackend,
+        RateLimitConfig,
+        create_rate_limit_backend,
+    )
+    from shetabpy.storage import StorageBackend, StorageConfig, create_storage_backend
+
     graph = existing_graph if existing_graph is not None else DependencyGraph()
     resolved_config = config if config is not None else ShetabConfig()
     if graph.get(ShetabConfig) is None:
         graph.add_instance(ShetabConfig, resolved_config, replace=True)
+    resolved_cache_cfg = cache_config if cache_config is not None else CacheConfig()
+    if graph.get(CacheConfig) is None:
+        graph.add_instance(CacheConfig, resolved_cache_cfg, replace=True)
+    resolved_cache_backend = cache_backend
+    if graph.get(CacheBackend) is None:
+        if resolved_cache_backend is None:
+            resolved_cache_backend = create_cache_backend(resolved_cache_cfg)
+        graph.add_instance(CacheBackend, resolved_cache_backend, replace=True)
+    else:
+        existing_cb_spec = graph.get(CacheBackend)
+        if (
+            resolved_cache_backend is None
+            and existing_cb_spec is not None
+            and existing_cb_spec.kind == "instance"
+        ):
+            resolved_cache_backend = cast("CacheBackend", existing_cb_spec.target)
+
+    resolved_rl_cfg = rate_limit_config if rate_limit_config is not None else RateLimitConfig()
+    if graph.get(RateLimitConfig) is None:
+        graph.add_instance(RateLimitConfig, resolved_rl_cfg, replace=True)
+    if graph.get(RateLimitBackend) is None:
+        resolved_rl_backend = (
+            rate_limit_backend
+            if rate_limit_backend is not None
+            else create_rate_limit_backend(
+                resolved_rl_cfg,
+                cache_backend=resolved_cache_backend,
+            )
+        )
+        graph.add_instance(RateLimitBackend, resolved_rl_backend, replace=True)
+
+    resolved_storage_cfg = storage_config if storage_config is not None else StorageConfig()
+    if graph.get(StorageConfig) is None:
+        graph.add_instance(StorageConfig, resolved_storage_cfg, replace=True)
+    if graph.get(StorageBackend) is None:
+        resolved_storage_backend = (
+            storage_backend
+            if storage_backend is not None
+            else create_storage_backend(resolved_storage_cfg)
+        )
+        graph.add_instance(StorageBackend, resolved_storage_backend, replace=True)
 
     scan_result = (
         discovered if discovered is not None else (discover_from_modules(scan) if scan else None)
@@ -331,6 +583,8 @@ class ApplicationBundle:
     registry: RouteRegistry
     di_graph: DependencyGraph
     app_settings: AppBuildSettings | None = None
+    startup_hooks: tuple[LifecycleHook, ...] = ()
+    shutdown_hooks: tuple[LifecycleHook, ...] = ()
 
 
 def build_application_bundle(
@@ -343,6 +597,12 @@ def build_application_bundle(
     providers: Sequence[Callable[..., object]] = (),
     config: ShetabConfig | None = None,
     react_config: ReactConfig | None = None,
+    cache_config: CacheConfig | None = None,
+    cache_backend: CacheBackend | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    rate_limit_backend: RateLimitBackend | None = None,
+    storage_config: StorageConfig | None = None,
+    storage_backend: StorageBackend | None = None,
 ) -> ApplicationBundle:
     """Discover routes, DI graph, and app-level HTTP/security settings in one pass."""
     discovered = discover_from_modules(scan) if scan else None
@@ -380,9 +640,21 @@ def build_application_bundle(
         services=services,
         providers=providers,
         config=config,
+        cache_config=cache_config,
+        cache_backend=cache_backend,
+        rate_limit_config=rate_limit_config,
+        rate_limit_backend=rate_limit_backend,
+        storage_config=storage_config,
+        storage_backend=storage_backend,
         discovered=discovered,
     )
-    return ApplicationBundle(registry=registry, di_graph=di_graph, app_settings=app_settings)
+    return ApplicationBundle(
+        registry=registry,
+        di_graph=di_graph,
+        app_settings=app_settings,
+        startup_hooks=discovered.startup_hooks if discovered is not None else (),
+        shutdown_hooks=discovered.shutdown_hooks if discovered is not None else (),
+    )
 
 
 def build_application_components(
@@ -395,6 +667,12 @@ def build_application_components(
     providers: Sequence[Callable[..., object]] = (),
     config: ShetabConfig | None = None,
     react_config: ReactConfig | None = None,
+    cache_config: CacheConfig | None = None,
+    cache_backend: CacheBackend | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    rate_limit_backend: RateLimitBackend | None = None,
+    storage_config: StorageConfig | None = None,
+    storage_backend: StorageBackend | None = None,
 ) -> tuple[RouteRegistry, DependencyGraph]:
     """Perform single-pass discovery and build validated RouteRegistry + DependencyGraph."""
     bundle = build_application_bundle(
@@ -406,6 +684,12 @@ def build_application_components(
         providers=providers,
         config=config,
         react_config=react_config,
+        cache_config=cache_config,
+        cache_backend=cache_backend,
+        rate_limit_config=rate_limit_config,
+        rate_limit_backend=rate_limit_backend,
+        storage_config=storage_config,
+        storage_backend=storage_backend,
     )
     return (bundle.registry, bundle.di_graph)
 
@@ -462,6 +746,12 @@ def _build_specialized_route_handler(
     container: DIContainer | None = None,
     max_body_bytes: int,
     render_registry: RenderRegistry | None = None,
+    require_auth_by_default: bool = False,
+    cache_config: CacheConfig | None = None,
+    cache_backend: CacheBackend | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    rate_limit_backend: RateLimitBackend | None = None,
+    csrf_config: CSRFConfig | None = None,
 ) -> _CompiledDispatchFn:
     has_route_di = bool(route_def.di_params)
     has_ctrl_di = bool(route_def.controller_di_params)
@@ -491,6 +781,124 @@ def _build_specialized_route_handler(
     needs_render_mode_ctx = (effective_mode in HTML_RENDER_MODES) or (
         effective_mode == "json" and default_render_mode in HTML_RENDER_MODES
     )
+    effective_auth = (
+        route_def.auth
+        if route_def.auth is not None
+        else (AuthMetadata() if require_auth_by_default and not route_def.is_public else None)
+    )
+    default_headers = route_def.response_headers
+    server_cache_meta = route_def.server_cache
+    rate_limits_meta = route_def.rate_limits
+    effective_csrf_cfg: CSRFConfig | None
+    if route_def.csrf_required is False:
+        effective_csrf_cfg = None
+    elif route_def.csrf_required is True:
+        if csrf_config is not None:
+            effective_csrf_cfg = csrf_config
+        else:
+            from shetabpy.http.csrf import CSRFConfig as _RuntimeCSRFConfig
+
+            effective_csrf_cfg = _RuntimeCSRFConfig()
+    else:
+        effective_csrf_cfg = csrf_config
+
+    needs_outer_auth = effective_auth is not None and (
+        server_cache_meta is not None or bool(rate_limits_meta) or effective_csrf_cfg is not None
+    )
+
+    def _finalize_dispatch(inner: _CompiledDispatchFn) -> _CompiledDispatchFn:
+        wrapped: _CompiledDispatchFn = inner
+        if server_cache_meta is not None:
+            from shetabpy.cache import (
+                CacheBackend,
+                CacheConfig,
+                create_cache_backend,
+                wrap_route_handler_with_cache,
+            )
+
+            active_cache_cfg = cache_config
+            if active_cache_cfg is None and container is not None:
+                cfg_spec = container.graph.get(CacheConfig)
+                if cfg_spec is not None and cfg_spec.kind == "instance":
+                    active_cache_cfg = cast("CacheConfig", cfg_spec.target)
+            if active_cache_cfg is None:
+                active_cache_cfg = CacheConfig()
+
+            active_cache_backend = cache_backend
+            if active_cache_backend is None and container is not None:
+                backend_spec = container.graph.get(CacheBackend)
+                if backend_spec is not None and backend_spec.kind == "instance":
+                    active_cache_backend = cast("CacheBackend", backend_spec.target)
+            if active_cache_backend is None:
+                active_cache_backend = create_cache_backend(active_cache_cfg)
+
+            wrapped = wrap_route_handler_with_cache(
+                wrapped,
+                server_cache_meta,
+                active_cache_backend,
+                active_cache_cfg,
+                default_namespace=f"{route_def.handler_module}.{route_def.handler_qualname}",
+            )
+        if effective_csrf_cfg is not None:
+            from shetabpy.http.csrf import wrap_route_handler_with_csrf
+
+            wrapped = wrap_route_handler_with_csrf(
+                wrapped,
+                effective_csrf_cfg,
+                max_body_bytes=max_body_bytes,
+                render_mode=effective_mode,
+                set_render_mode=needs_render_mode_ctx,
+            )
+        if rate_limits_meta:
+            from shetabpy.http.rate_limit import (
+                RateLimitBackend,
+                RateLimitConfig,
+                create_rate_limit_backend,
+                wrap_route_handler_with_rate_limit,
+            )
+
+            active_rl_cfg = rate_limit_config
+            if active_rl_cfg is None and container is not None:
+                rl_cfg_spec = container.graph.get(RateLimitConfig)
+                if rl_cfg_spec is not None and rl_cfg_spec.kind == "instance":
+                    active_rl_cfg = cast("RateLimitConfig", rl_cfg_spec.target)
+            if active_rl_cfg is None:
+                active_rl_cfg = RateLimitConfig()
+
+            active_rl_backend = rate_limit_backend
+            if active_rl_backend is None and container is not None:
+                rl_backend_spec = container.graph.get(RateLimitBackend)
+                if rl_backend_spec is not None and rl_backend_spec.kind == "instance":
+                    active_rl_backend = cast("RateLimitBackend", rl_backend_spec.target)
+            if active_rl_backend is None:
+                active_rl_backend = create_rate_limit_backend(active_rl_cfg)
+
+            wrapped = wrap_route_handler_with_rate_limit(
+                wrapped,
+                rate_limits_meta,
+                active_rl_backend,
+                active_rl_cfg,
+                default_scope=f"{route_def.method}:{route_def.normalized_path}",
+                render_mode=effective_mode,
+                set_render_mode=needs_render_mode_ctx,
+            )
+        if needs_outer_auth:
+            assert effective_auth is not None
+            wrapped = wrap_route_handler_with_auth(
+                wrapped,
+                effective_auth.scopes,
+                www_authenticate=effective_auth.www_authenticate,
+                render_mode=effective_mode,
+                set_render_mode=needs_render_mode_ctx,
+            )
+        if route_def.middlewares:
+            wrapped = wrap_route_handler_with_middlewares(
+                wrapped,
+                route_def.middlewares,
+                render_mode=effective_mode,
+                set_render_mode=needs_render_mode_ctx,
+            )
+        return wrapped
 
     static_controller_instance = (
         route_def.controller_cls()
@@ -529,6 +937,8 @@ def _build_specialized_route_handler(
     cookie_params_spec = route_def.cookie_params
     request_param_spec = route_def.request_param
     form_param_spec = route_def.form_param
+    form_fields_spec = route_def.form_fields
+    file_params_spec = route_def.file_params
     di_params_spec = route_def.di_params
     ctrl_di_params_spec = route_def.controller_di_params
     controller_cls = route_def.controller_cls
@@ -543,6 +953,8 @@ def _build_specialized_route_handler(
         or cookie_params_spec
         or request_param_spec is not None
         or form_param_spec is not None
+        or form_fields_spec
+        or file_params_spec
         or body_param_spec is not None
     )
     adapter = response_adapter if response_adapter is not None else fallback_adapter
@@ -588,6 +1000,13 @@ def _build_specialized_route_handler(
             del path_params
             if needs_render_mode_ctx:
                 set_active_render_mode(effective_mode)
+            if effective_auth is not None and not needs_outer_auth:
+                require_auth(
+                    effective_auth.scopes,
+                    www_authenticate=effective_auth.www_authenticate,
+                )
+            if default_headers:
+                send = wrap_send_with_default_headers(send, default_headers)
             if is_async:
                 result = await cast("Awaitable[object]", raw_callable())
             else:
@@ -601,7 +1020,7 @@ def _build_specialized_route_handler(
                 return
             await _send_result(result, scope, receive, send)
 
-        return _dispatch_no_params
+        return _finalize_dispatch(_dispatch_no_params)
 
     all_app_scoped_di = (
         container is not None
@@ -617,6 +1036,7 @@ def _build_specialized_route_handler(
         scope: HTTPScope,
         receive: Receive,
         path_params: dict[str, str],
+        multipart_data: MultipartFormData | None = None,
     ) -> dict[str, object]:
         kwargs: dict[str, object] = {}
 
@@ -632,17 +1052,18 @@ def _build_specialized_route_handler(
         if query_params_spec:
             query_map = parse_query_params(scope)
             for q_spec in query_params_spec:
-                values = query_map.get(q_spec.name)
+                q_key = q_spec.alias or q_spec.name
+                values = query_map.get(q_key)
                 if not values:
                     if q_spec.required:
-                        msg = f"Missing required query parameter {q_spec.name!r}."
+                        msg = f"Missing required query parameter {q_key!r}."
                         raise HTTPException(
                             422,
                             msg,
                             error_code="validation_error",
                             errors=(
                                 FieldError(
-                                    loc=("query", q_spec.name),
+                                    loc=("query", q_key),
                                     message=msg,
                                     type="missing",
                                 ),
@@ -653,7 +1074,7 @@ def _build_specialized_route_handler(
                     kwargs[q_spec.name] = coerce_scalar(
                         values[-1],
                         q_spec.annotation,
-                        q_spec.name,
+                        q_key,
                         location="query",
                     )
 
@@ -725,23 +1146,70 @@ def _build_specialized_route_handler(
             )
             kwargs[request_param_spec.name] = req_obj
 
-        if form_param_spec is not None and form_adapter is not None:
-            form_req = req_obj or Request(scope, receive, max_body_bytes=max_body_bytes)
-            form_data = await form_req.form()
-            if not form_data and form_param_spec.required:
-                try:
-                    kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
-                except ValidationError as exc:
-                    raise validation_http_exception(exc, source="form") from exc
-            elif not form_data:
-                kwargs[form_param_spec.name] = (
-                    form_param_spec.default if form_param_spec.has_default else None
+        if file_params_spec:
+            assert multipart_data is not None
+            for f_spec in file_params_spec:
+                f_key = f_spec.alias or f_spec.name
+                kwargs[f_spec.name] = bind_file_param(
+                    multipart_data,
+                    name=f_spec.name,
+                    wire_name=f_key,
+                    is_multi=f_spec.is_multi,
+                    required=f_spec.required,
+                    has_default=f_spec.has_default,
+                    default=f_spec.default,
+                    max_bytes=f_spec.max_bytes,
+                    allowed_types=f_spec.allowed_types,
                 )
+
+        if form_param_spec is not None or form_fields_spec:
+            if multipart_data is not None:
+                form_data = multipart_data.field_map()
             else:
-                try:
-                    kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
-                except ValidationError as exc:
-                    raise validation_http_exception(exc, source="form") from exc
+                form_req = req_obj or Request(scope, receive, max_body_bytes=max_body_bytes)
+                form_data = await form_req.form()
+
+            if form_param_spec is not None and form_adapter is not None:
+                if not form_data and form_param_spec.required:
+                    try:
+                        kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
+                    except ValidationError as exc:
+                        raise validation_http_exception(exc, source="form") from exc
+                elif not form_data:
+                    kwargs[form_param_spec.name] = (
+                        form_param_spec.default if form_param_spec.has_default else None
+                    )
+                else:
+                    try:
+                        kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
+                    except ValidationError as exc:
+                        raise validation_http_exception(exc, source="form") from exc
+
+            for ff_spec in form_fields_spec:
+                ff_key = ff_spec.alias or ff_spec.name
+                if ff_key not in form_data:
+                    if ff_spec.required:
+                        msg = f"Missing required form field {ff_key!r}."
+                        raise HTTPException(
+                            422,
+                            msg,
+                            error_code="validation_error",
+                            errors=(
+                                FieldError(
+                                    loc=("form", ff_key),
+                                    message=msg,
+                                    type="missing",
+                                ),
+                            ),
+                        )
+                    kwargs[ff_spec.name] = ff_spec.default if ff_spec.has_default else None
+                else:
+                    kwargs[ff_spec.name] = coerce_scalar(
+                        form_data[ff_key],
+                        ff_spec.annotation,
+                        ff_key,
+                        location="form",
+                    )
 
         if body_param_spec is not None and body_adapter is not None:
             raw_body = await read_request_body(receive, max_bytes=max_body_bytes)
@@ -765,15 +1233,20 @@ def _build_specialized_route_handler(
 
         return kwargs
 
-    async def _dispatch(
+    async def _dispatch_inner(
         scope: HTTPScope,
         receive: Receive,
         send: Send,
         path_params: dict[str, str],
+        multipart_data: MultipartFormData | None,
     ) -> None:
-        if needs_render_mode_ctx:
-            set_active_render_mode(effective_mode)
-        kwargs = await _extract_http_kwargs(scope, receive, path_params) if has_http_params else {}
+        if default_headers:
+            send = wrap_send_with_default_headers(send, default_headers)
+        kwargs = (
+            await _extract_http_kwargs(scope, receive, path_params, multipart_data)
+            if has_http_params
+            else {}
+        )
 
         if not needs_di:
             if is_async:
@@ -791,10 +1264,14 @@ def _build_specialized_route_handler(
             return
 
         assert container is not None
+        tx_fn = None
+        if route_def.transactional:
+            from shetabpy.database.transactions import transaction as tx_fn
+
         if all_app_scoped_di and not container.has_overrides:
             target_callable = raw_callable
+            ctrl_kwargs_fast: dict[str, object] = {}
             if has_ctrl_di and controller_cls is not None:
-                ctrl_kwargs_fast: dict[str, object] = {}
                 for c_spec in ctrl_di_params_spec:
                     dep_val = container.get_singleton(c_spec.annotation)
                     if dep_val is UNSET:
@@ -809,7 +1286,15 @@ def _build_specialized_route_handler(
                     dep_val = await container.resolve(d_spec.annotation)
                 kwargs[d_spec.name] = dep_val
 
-            if is_async:
+            if tx_fn is not None and route_def.transactional_session_param is not None:
+                raw_sess = (
+                    ctrl_kwargs_fast[route_def.transactional_session_param]
+                    if route_def.transactional_session_source == "controller"
+                    else kwargs[route_def.transactional_session_param]
+                )
+                async with tx_fn(cast("AsyncSession", raw_sess)):
+                    result = await cast("Awaitable[object]", target_callable(**kwargs))
+            elif is_async:
                 result = await cast("Awaitable[object]", target_callable(**kwargs))
             else:
                 result = await asyncio.to_thread(target_callable, **kwargs)
@@ -826,8 +1311,8 @@ def _build_specialized_route_handler(
         encoded_fallback: bytes | None = None
         async with container.create_request_scope() as req_scope:
             target_callable = raw_callable
+            ctrl_kwargs: dict[str, object] = {}
             if has_ctrl_di and controller_cls is not None:
-                ctrl_kwargs: dict[str, object] = {}
                 for c_spec in ctrl_di_params_spec:
                     ctrl_kwargs[c_spec.name] = await req_scope.resolve_token(c_spec.annotation)
                 ctrl_instance = controller_cls(**ctrl_kwargs)
@@ -836,7 +1321,15 @@ def _build_specialized_route_handler(
             for d_spec in di_params_spec:
                 kwargs[d_spec.name] = await req_scope.resolve_token(d_spec.annotation)
 
-            if is_async:
+            if tx_fn is not None and route_def.transactional_session_param is not None:
+                raw_sess = (
+                    ctrl_kwargs[route_def.transactional_session_param]
+                    if route_def.transactional_session_source == "controller"
+                    else kwargs[route_def.transactional_session_param]
+                )
+                async with tx_fn(cast("AsyncSession", raw_sess)):
+                    result = await cast("Awaitable[object]", target_callable(**kwargs))
+            elif is_async:
                 result = await cast("Awaitable[object]", target_callable(**kwargs))
             else:
                 result = await asyncio.to_thread(target_callable, **kwargs)
@@ -851,7 +1344,35 @@ def _build_specialized_route_handler(
 
         await send_json_bytes(send, status_code, encoded_fallback)
 
-    return _dispatch
+    async def _dispatch(
+        scope: HTTPScope,
+        receive: Receive,
+        send: Send,
+        path_params: dict[str, str],
+    ) -> None:
+        if needs_render_mode_ctx:
+            set_active_render_mode(effective_mode)
+        if effective_auth is not None and not needs_outer_auth:
+            require_auth(
+                effective_auth.scopes,
+                www_authenticate=effective_auth.www_authenticate,
+            )
+        if file_params_spec:
+            allow_urlencoded = not any(f.required for f in file_params_spec)
+            multipart_data = await parse_route_multipart(
+                scope,
+                receive,
+                max_body_bytes=max_body_bytes,
+                allow_urlencoded=allow_urlencoded,
+            )
+            try:
+                await _dispatch_inner(scope, receive, send, path_params, multipart_data)
+            finally:
+                await multipart_data.close()
+            return
+        await _dispatch_inner(scope, receive, send, path_params, None)
+
+    return _finalize_dispatch(_dispatch)
 
 
 def suppress_body_send(send: Send) -> Send:
@@ -875,6 +1396,12 @@ def compile_registry(
     render_registry: RenderRegistry | None = None,
     static_mounts: Sequence[StaticMount] = (),
     images_config: ImageConfig | None = None,
+    require_auth_by_default: bool = False,
+    cache_config: CacheConfig | None = None,
+    cache_backend: CacheBackend | None = None,
+    rate_limit_config: RateLimitConfig | None = None,
+    rate_limit_backend: RateLimitBackend | None = None,
+    csrf_config: CSRFConfig | None = None,
 ) -> CompiledApplication:
     """Compile a frozen RouteRegistry into an O(1)+trie ASGI HTTPHandler."""
     registry.freeze()
@@ -884,6 +1411,12 @@ def compile_registry(
             container=container,
             max_body_bytes=max_body_bytes,
             render_registry=render_registry,
+            require_auth_by_default=require_auth_by_default,
+            cache_config=cache_config,
+            cache_backend=cache_backend,
+            rate_limit_config=rate_limit_config,
+            rate_limit_backend=rate_limit_backend,
+            csrf_config=csrf_config,
         )
     )
     image_responder = ImageOptimizerResponder(images_config) if images_config is not None else None
@@ -1030,7 +1563,7 @@ class BuildArtifactResult:
 
 def _can_inline_route_di(route_def: RouteDefinition, di_graph: DependencyGraph | None) -> bool:
     """Return True if all transitive DI dependencies for *route_def* can be AOT-inlined."""
-    if di_graph is None:
+    if di_graph is None or route_def.transactional:
         return False
 
     visiting: set[object] = set()
@@ -1050,6 +1583,17 @@ def _can_inline_route_di(route_def: RouteDefinition, di_graph: DependencyGraph |
         if spec.kind not in ("class", "sync_factory", "async_factory"):
             return False
         if "<locals>" in spec.target_qualname or "." in spec.target_qualname:
+            return False
+        if (
+            spec.kind == "class"
+            and isinstance(spec.target, type)
+            and any(
+                get_server_cache_metadata(v) is not None
+                or get_transactional_metadata(v) is not None
+                for v in spec.target.__dict__.values()
+                if callable(v)
+            )
+        ):
             return False
         visiting.add(token)
         for dep in spec.dependencies:
@@ -1168,6 +1712,8 @@ def render_compiled_app_source(
     images_config: ImageConfig | None = None,
     image_manifest_path: str | None = None,
     ssg_pages: Sequence[SSGPageRecord] = (),
+    startup_hooks: Sequence[LifecycleHook] = (),
+    shutdown_hooks: Sequence[LifecycleHook] = (),
 ) -> str:
     """Generate deterministic Python source code for pre-wired AOT request dispatch."""
     routes = registry.freeze()
@@ -1206,9 +1752,148 @@ def render_compiled_app_source(
     )
     has_di_routes = any(r.di_params or r.controller_di_params for r in active_runtime_routes)
     has_di = has_di_providers or has_di_routes
+    has_cached_routes = any(r.server_cache is not None for r in active_runtime_routes)
+    has_rate_limited_routes = any(bool(r.rate_limits) for r in active_runtime_routes)
+    has_default_headers = any(bool(r.response_headers) for r in active_runtime_routes)
+    has_multipart_routes = any(bool(r.file_params) for r in active_runtime_routes)
+    has_transactional_routes = any(r.transactional for r in active_runtime_routes)
+    uses_matcher_builder = has_di or has_cached_routes or has_rate_limited_routes
+
+    has_app_csrf = app_settings is not None and app_settings.csrf is not None
+    has_route_csrf_wrappers = any(
+        r.csrf_required is True or (r.csrf_required is None and has_app_csrf)
+        for r in active_runtime_routes
+    )
+    needs_standalone_csrf_default = (
+        any(r.csrf_required is True for r in active_runtime_routes) and not has_app_csrf
+    )
+    has_csrf_config_usage = has_app_csrf or needs_standalone_csrf_default
+    effective_trusted_proxies: tuple[str, ...] = (
+        app_settings.trusted_proxies if app_settings is not None else ()
+    )
+
+    ssg_route_by_path: dict[str, RouteDefinition] = {
+        r.normalized_path: r for idx, r in enumerate(routes) if effective_modes[idx] == "ssg"
+    }
+    ssg_cache_control_list: list[str] = []
+    ssg_extra_headers_list: list[tuple[ASGIHeader, ...]] = []
+    for rec in ssg_pages:
+        src_route = ssg_route_by_path.get(rec.source_route)
+        cc_val = (
+            src_route.cache_control.header_value
+            if src_route is not None and src_route.cache_control is not None
+            else "public, max-age=3600"
+        )
+        extra_hdrs: tuple[ASGIHeader, ...] = (
+            tuple((k, v) for k, v in src_route.response_headers if k.lower() != b"cache-control")
+            if src_route is not None
+            else ()
+        )
+        ssg_cache_control_list.append(cc_val)
+        ssg_extra_headers_list.append(extra_hdrs)
+    has_ssg_extra_headers = any(bool(hdrs) for hdrs in ssg_extra_headers_list)
+    needs_default_headers_helper = has_default_headers or has_ssg_extra_headers
+
     has_cors = app_settings is not None and app_settings.cors is not None
     has_sec_headers = app_settings is not None and app_settings.security_headers is not None
     has_middlewares = app_settings is not None and bool(app_settings.middlewares)
+    effective_require_auth = (
+        app_settings.require_auth_by_default if app_settings is not None else False
+    )
+    effective_auths: list[AuthMetadata | None] = [
+        route_def.auth
+        if route_def.auth is not None
+        else (AuthMetadata() if effective_require_auth and not route_def.is_public else None)
+        for route_def in routes
+    ]
+    has_route_auth = any(
+        effective_auths[idx] is not None
+        and not (
+            effective_modes[idx] == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes
+        )
+        for idx, route_def in enumerate(routes)
+    )
+    has_cached_route_auth = any(
+        effective_auths[idx] is not None
+        and (
+            route_def.server_cache is not None
+            or bool(route_def.rate_limits)
+            or route_def.csrf_required is True
+            or (route_def.csrf_required is None and has_app_csrf)
+        )
+        and not (
+            effective_modes[idx] == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes
+        )
+        for idx, route_def in enumerate(routes)
+    )
+    has_route_middlewares = any(
+        bool(route_def.middlewares)
+        and not (
+            effective_modes[idx] == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes
+        )
+        for idx, route_def in enumerate(routes)
+    )
+
+    def _is_top_level_symbol(obj: object) -> bool:
+        mod = getattr(obj, "__module__", None)
+        qual = getattr(obj, "__qualname__", None)
+        return (
+            isinstance(mod, str)
+            and isinstance(qual, str)
+            and "<locals>" not in qual
+            and "<lambda>" not in qual
+            and "." not in qual
+        )
+
+    needs_server_cache_meta_type = False
+    needs_resolve_cache_meta_helper = False
+    for route_def in active_runtime_routes:
+        cache_meta = route_def.server_cache
+        if cache_meta is None:
+            continue
+        needs_server_cache_meta_type = True
+        key_ok = (
+            cache_meta.key is None
+            or isinstance(cache_meta.key, str)
+            or _is_top_level_symbol(cache_meta.key)
+        )
+        cond_ok = cache_meta.condition is None or _is_top_level_symbol(cache_meta.condition)
+        if not (key_ok and cond_ok):
+            needs_resolve_cache_meta_helper = True
+    needs_rl_meta_type = False
+    needs_resolve_rl_meta_helper = False
+    for route_def in active_runtime_routes:
+        if not route_def.rate_limits:
+            continue
+        needs_rl_meta_type = True
+        if not all(
+            isinstance(rule.key, str) or _is_top_level_symbol(rule.key)
+            for rule in route_def.rate_limits
+        ):
+            needs_resolve_rl_meta_helper = True
+    needs_resolve_route_mw_helper = False
+    for idx, route_def in enumerate(routes):
+        if not route_def.middlewares or (
+            effective_modes[idx] == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes
+        ):
+            continue
+        is_router = (
+            route_def.router_module is not None
+            and route_def.router_name is not None
+            and route_def.router_entry_index is not None
+        )
+        if is_router:
+            continue
+        all_top_level = all(
+            isinstance(getattr(mw, "__module__", None), str)
+            and isinstance(getattr(mw, "__qualname__", None), str)
+            and "<locals>" not in str(getattr(mw, "__qualname__", ""))
+            and "." not in str(getattr(mw, "__qualname__", ""))
+            for mw in route_def.middlewares
+        )
+        if not all_top_level:
+            needs_resolve_route_mw_helper = True
+            break
 
     has_react_routes = any(mode == "react" for mode in effective_modes)
     has_runtime_react = has_react_routes or (
@@ -1323,9 +2008,27 @@ def render_compiled_app_source(
 
     imports = _ImportTracker()
     asgi_imports = ["HTTPScope", "Receive", "Send"]
+    if needs_default_headers_helper:
+        asgi_imports.insert(0, "ASGIHeader")
     if needs_send_html_bytes:
         asgi_imports.append("send_html_bytes")
     asgi_imports.append("send_json_bytes")
+    cache_imports = ["CacheBackend", "CacheConfig", "create_cache_backend"]
+    if has_cached_routes:
+        cache_imports.append("wrap_route_handler_with_cache")
+    rl_imports = ["RateLimitBackend", "RateLimitConfig", "create_rate_limit_backend"]
+    if has_rate_limited_routes:
+        rl_imports.append("wrap_route_handler_with_rate_limit")
+    csrf_imports: list[str] = []
+    if has_csrf_config_usage:
+        csrf_imports.append("CSRFConfig")
+    if has_route_csrf_wrappers:
+        csrf_imports.append("wrap_route_handler_with_csrf")
+    meta_imports: list[str] = []
+    if needs_rl_meta_type:
+        meta_imports.append("RateLimitMetadata")
+    if needs_server_cache_meta_type:
+        meta_imports.append("ServerCacheMetadata")
     lines: list[str] = [
         '"""Auto-generated by `shetabpy build`. Do not edit manually."""',
         "",
@@ -1338,6 +2041,7 @@ def render_compiled_app_source(
         "from pydantic import TypeAdapter, ValidationError",
         "",
         "from shetabpy.application import Shetab",
+        f"from shetabpy.cache import {', '.join(cache_imports)}",
         "from shetabpy.config import ShetabConfig",
         f"from shetabpy.core.asgi import {', '.join(asgi_imports)}",
         "from shetabpy.core.compiler import (",
@@ -1347,12 +2051,32 @@ def render_compiled_app_source(
         "    coerce_uuid,",
         "    parse_cookie_map,",
         "    parse_header_map,",
+        *(["    parse_route_multipart,"] if has_multipart_routes else []),
         "    parse_query_params,",
         "    read_request_body,",
+        *(["    resolve_rate_limit_metadata_from_target,"] if needs_resolve_rl_meta_helper else []),
+        *(["    resolve_route_middlewares_from_targets,"] if needs_resolve_route_mw_helper else []),
+        *(
+            ["    resolve_server_cache_metadata_from_target,"]
+            if needs_resolve_cache_meta_helper
+            else []
+        ),
         "    suppress_body_send,",
+        *(["    wrap_route_handler_with_auth,"] if has_cached_route_auth else []),
+        *(["    wrap_route_handler_with_middlewares,"] if has_route_middlewares else []),
+        *(["    wrap_send_with_default_headers,"] if needs_default_headers_helper else []),
         ")",
+        *(
+            [f"from shetabpy.core.metadata import {', '.join(meta_imports)}"]
+            if meta_imports
+            else []
+        ),
+        *([f"from shetabpy.http.csrf import {', '.join(csrf_imports)}"] if csrf_imports else []),
+        *(["from shetabpy.http.multipart import bind_file_param"] if has_multipart_routes else []),
+        f"from shetabpy.http.rate_limit import {', '.join(rl_imports)}",
         "from shetabpy.http.request import Request",
         "from shetabpy.http.response import Response",
+        "from shetabpy.storage import StorageBackend, StorageConfig, create_storage_backend",
     ]
     if has_render_mode_ctx:
         lines.append("from shetabpy.core.context import set_active_render_mode")
@@ -1392,17 +2116,21 @@ def render_compiled_app_source(
     if has_dynamic_ssg_routes:
         lines.append("from shetabpy.rendering.react.ssg import DynamicSSGEngine")
         lines.append("from shetabpy.rendering.registry import RenderRegistry")
-    if has_middlewares:
+    if has_middlewares or has_route_middlewares:
         lines.append("from shetabpy.http.middleware import Middleware")
-    if has_cors or has_sec_headers:
+    if has_cors or has_sec_headers or has_route_auth:
         sec_imports: list[str] = []
         if has_cors:
             sec_imports.append("CORSConfig")
         if has_sec_headers:
             sec_imports.append("SecurityHeadersConfig")
+        if has_route_auth:
+            sec_imports.append("require_auth")
         lines.append(f"from shetabpy.http.security import {', '.join(sec_imports)}")
     if has_di:
         lines.append("from shetabpy.di import UNSET, DIContainer, DependencyGraph")
+    if has_transactional_routes:
+        lines.append("from shetabpy.database.transactions import transaction")
     lines.extend(
         [
             "from shetabpy.exceptions import FieldError, HTTPException, validation_http_exception",
@@ -1425,9 +2153,23 @@ def render_compiled_app_source(
     if has_di:
         di_lines.extend(
             [
-                "def _build_di_graph(config: ShetabConfig) -> DependencyGraph:",
+                "def _build_di_graph(",
+                "    config: ShetabConfig,",
+                "    cache_config: CacheConfig,",
+                "    cache_backend: CacheBackend,",
+                "    rate_limit_config: RateLimitConfig,",
+                "    rate_limit_backend: RateLimitBackend,",
+                "    storage_config: StorageConfig,",
+                "    storage_backend: StorageBackend,",
+                ") -> DependencyGraph:",
                 "    graph = DependencyGraph()",
                 "    graph.add_instance(ShetabConfig, config, replace=True)",
+                "    graph.add_instance(CacheConfig, cache_config, replace=True)",
+                "    graph.add_instance(CacheBackend, cache_backend, replace=True)",
+                "    graph.add_instance(RateLimitConfig, rate_limit_config, replace=True)",
+                "    graph.add_instance(RateLimitBackend, rate_limit_backend, replace=True)",
+                "    graph.add_instance(StorageConfig, storage_config, replace=True)",
+                "    graph.add_instance(StorageBackend, storage_backend, replace=True)",
             ]
         )
         if di_graph is not None:
@@ -1454,13 +2196,19 @@ def render_compiled_app_source(
 
     for idx, route_def in enumerate(routes):
         effective_mode = effective_modes[idx]
+        effective_auth = effective_auths[idx]
         if effective_mode == "ssg" and route_def.normalized_path in pre_rendered_ssg_routes:
             continue
         file_route_marker = get_file_route_marker(route_def.handler)
         if file_route_marker is not None:
             fn_name = f"_route_{idx}"
-            outer_indent = "" if not has_di else "    "
-            inner_indent = "    " if not has_di else "        "
+            outer_indent = "" if not uses_matcher_builder else "    "
+            inner_indent = "    " if not uses_matcher_builder else "        "
+            if route_def.response_headers:
+                adapter_lines.append(
+                    f"_DEFAULT_HEADERS_{idx}: tuple[ASGIHeader, ...] = "
+                    f"{route_def.response_headers!r}"
+                )
             handler_lines.extend(
                 [
                     f"{outer_indent}async def {fn_name}(",
@@ -1470,6 +2218,23 @@ def render_compiled_app_source(
                     f"{inner_indent}path_params: dict[str, str],",
                     f"{outer_indent}) -> None:",
                     f"{inner_indent}set_active_render_mode('react')",
+                    *(
+                        [
+                            f"{inner_indent}require_auth("
+                            f"{effective_auth.scopes!r}, "
+                            f"www_authenticate={effective_auth.www_authenticate!r})"
+                        ]
+                        if effective_auth is not None
+                        else []
+                    ),
+                    *(
+                        [
+                            f"{inner_indent}send = wrap_send_with_default_headers("
+                            f"send, _DEFAULT_HEADERS_{idx})"
+                        ]
+                        if route_def.response_headers
+                        else []
+                    ),
                     f"{inner_indent}_req = Request(scope, receive, path_params=path_params)",
                     (
                         f"{inner_indent}await _REACT_RENDERER.render("
@@ -1480,8 +2245,9 @@ def render_compiled_app_source(
                     "",
                 ]
             )
+            matcher_indent = "    " if uses_matcher_builder else ""
             matcher_lines.append(
-                f"{outer_indent}matcher.add('GET', {route_def.normalized_path!r}, {fn_name})"
+                f"{matcher_indent}matcher.add('GET', {route_def.normalized_path!r}, {fn_name})"
             )
             continue
         is_python_html_route = effective_mode == "python"
@@ -1565,20 +2331,41 @@ def render_compiled_app_source(
                     f"{resp_adapter_name}: TypeAdapter[object] = TypeAdapter(object)"
                 )
 
+        if route_def.response_headers:
+            adapter_lines.append(
+                f"_DEFAULT_HEADERS_{idx}: tuple[ASGIHeader, ...] = {route_def.response_headers!r}"
+            )
+
         fn_name = f"_route_{idx}"
-        indent = "    " if not has_di else "        "
+        indent = "    " if not uses_matcher_builder else "        "
         handler_lines.extend(
             [
-                f"{indent[:-4] if has_di else ''}async def {fn_name}(",
+                f"{indent[:-4] if uses_matcher_builder else ''}async def {fn_name}(",
                 f"{indent}scope: HTTPScope,",
                 f"{indent}receive: Receive,",
                 f"{indent}send: Send,",
                 f"{indent}path_params: dict[str, str],",
-                f"{indent[:-4] if has_di else ''}) -> None:",
+                f"{indent[:-4] if uses_matcher_builder else ''}) -> None:",
             ]
+        )
+        route_csrf_active = route_def.csrf_required is True or (
+            route_def.csrf_required is None and has_app_csrf
+        )
+        route_needs_outer_auth = effective_auth is not None and (
+            route_def.server_cache is not None or bool(route_def.rate_limits) or route_csrf_active
         )
         if route_sets_render_ctx:
             handler_lines.append(f"{indent}set_active_render_mode({effective_mode!r})")
+        if effective_auth is not None and not route_needs_outer_auth:
+            handler_lines.append(
+                f"{indent}require_auth("
+                f"{effective_auth.scopes!r}, "
+                f"www_authenticate={effective_auth.www_authenticate!r})"
+            )
+        if route_def.response_headers:
+            handler_lines.append(
+                f"{indent}send = wrap_send_with_default_headers(send, _DEFAULT_HEADERS_{idx})"
+            )
 
         call_args: list[str] = []
         for p_spec in route_def.path_params:
@@ -1590,15 +2377,15 @@ def render_compiled_app_source(
         if route_def.query_params:
             handler_lines.append(f"{indent}_query = parse_query_params(scope)")
             for q_spec in route_def.query_params:
+                q_key = q_spec.alias or q_spec.name
                 q_vals = f"_qvals_{q_spec.name}"
                 q_var = f"_q_{q_spec.name}"
-                handler_lines.append(f"{indent}{q_vals} = _query.get({q_spec.name!r})")
+                handler_lines.append(f"{indent}{q_vals} = _query.get({q_key!r})")
                 handler_lines.append(f"{indent}if not {q_vals}:")
                 if q_spec.required:
-                    msg = repr(f"Missing required query parameter {q_spec.name!r}.")
+                    msg = repr(f"Missing required query parameter {q_key!r}.")
                     err_expr = (
-                        f"(FieldError(loc=('query', {q_spec.name!r}), "
-                        f"message={msg}, type='missing'),)"
+                        f"(FieldError(loc=('query', {q_key!r}), message={msg}, type='missing'),)"
                     )
                     handler_lines.append(
                         f"{indent}    raise HTTPException("
@@ -1623,8 +2410,7 @@ def render_compiled_app_source(
                 if h_spec.required:
                     msg = repr(f"Missing required header {h_key!r}.")
                     err_expr = (
-                        f"(FieldError(loc=('header', {h_key!r}), "
-                        f"message={msg}, type='missing'),)"
+                        f"(FieldError(loc=('header', {h_key!r}), message={msg}, type='missing'),)"
                     )
                     handler_lines.append(
                         f"{indent}    raise HTTPException("
@@ -1649,8 +2435,7 @@ def render_compiled_app_source(
                 if c_spec.required:
                     msg = repr(f"Missing required cookie {c_key!r}.")
                     err_expr = (
-                        f"(FieldError(loc=('cookie', {c_key!r}), "
-                        f"message={msg}, type='missing'),)"
+                        f"(FieldError(loc=('cookie', {c_key!r}), message={msg}, type='missing'),)"
                     )
                     handler_lines.append(
                         f"{indent}    raise HTTPException("
@@ -1671,28 +2456,94 @@ def render_compiled_app_source(
             )
             call_args.append(f"{route_def.request_param.name}=_req_obj")
 
-        if route_def.form_param is not None and form_adapter_name is not None:
-            f_spec = route_def.form_param
-            if route_def.request_param is not None:
+        if route_def.file_params:
+            allow_urlencoded = not any(f.required for f in route_def.file_params)
+            handler_lines.extend(
+                [
+                    f"{indent}async with await parse_route_multipart(",
+                    f"{indent}    scope,",
+                    f"{indent}    receive,",
+                    f"{indent}    max_body_bytes={max_body_bytes},",
+                    f"{indent}    allow_urlencoded={allow_urlencoded!r},",
+                    f"{indent}) as _multipart:",
+                ]
+            )
+            indent = f"{indent}    "
+            for f_idx, f_spec in enumerate(route_def.file_params):
+                f_key = f_spec.alias or f_spec.name
+                f_var = f"_file_{f_idx}"
+                handler_lines.extend(
+                    [
+                        f"{indent}{f_var} = bind_file_param(",
+                        f"{indent}    _multipart,",
+                        f"{indent}    name={f_spec.name!r},",
+                        f"{indent}    wire_name={f_key!r},",
+                        f"{indent}    is_multi={f_spec.is_multi!r},",
+                        f"{indent}    required={f_spec.required!r},",
+                        f"{indent}    has_default={f_spec.has_default!r},",
+                        f"{indent}    default={f_spec.default!r},",
+                        f"{indent}    max_bytes={f_spec.max_bytes!r},",
+                        f"{indent}    allowed_types={f_spec.allowed_types!r},",
+                        f"{indent})",
+                    ]
+                )
+                call_args.append(f"{f_spec.name}={f_var}")
+
+        if route_def.form_param is not None or route_def.form_fields:
+            if route_def.file_params:
+                handler_lines.append(f"{indent}_form_data = _multipart.field_map()")
+            elif route_def.request_param is not None:
                 handler_lines.append(f"{indent}_form_data = await _req_obj.form()")
             else:
                 handler_lines.append(
                     f"{indent}_form_data = await Request("
                     f"scope, receive, max_body_bytes={max_body_bytes}).form()"
                 )
-            default_form_expr = repr(f_spec.default) if f_spec.has_default else "None"
-            handler_lines.extend(
-                [
-                    f"{indent}if not _form_data and not {f_spec.required!r}:",
-                    f"{indent}    _form_val = {default_form_expr}",
-                    f"{indent}else:",
-                    f"{indent}    try:",
-                    f"{indent}        _form_val = {form_adapter_name}.validate_python(_form_data)",
-                    f"{indent}    except ValidationError as exc:",
-                    f"{indent}        raise validation_http_exception(exc, source='form') from exc",
-                ]
-            )
-            call_args.append(f"{f_spec.name}=_form_val")
+
+            if route_def.form_param is not None and form_adapter_name is not None:
+                f_spec = route_def.form_param
+                default_form_expr = repr(f_spec.default) if f_spec.has_default else "None"
+                handler_lines.extend(
+                    [
+                        f"{indent}if not _form_data and not {f_spec.required!r}:",
+                        f"{indent}    _form_val = {default_form_expr}",
+                        f"{indent}else:",
+                        f"{indent}    try:",
+                        (
+                            f"{indent}        _form_val = "
+                            f"{form_adapter_name}.validate_python(_form_data)"
+                        ),
+                        f"{indent}    except ValidationError as exc:",
+                        (
+                            f"{indent}        raise validation_http_exception("
+                            "exc, source='form') from exc"
+                        ),
+                    ]
+                )
+                call_args.append(f"{f_spec.name}=_form_val")
+
+            for ff_idx, ff_spec in enumerate(route_def.form_fields):
+                ff_key = ff_spec.alias or ff_spec.name
+                ff_var = f"_ff_{ff_idx}"
+                handler_lines.append(f"{indent}if {ff_key!r} not in _form_data:")
+                if ff_spec.required:
+                    msg = repr(f"Missing required form field {ff_key!r}.")
+                    err_expr = (
+                        f"(FieldError(loc=('form', {ff_key!r}), message={msg}, type='missing'),)"
+                    )
+                    handler_lines.append(
+                        f"{indent}    raise HTTPException("
+                        f"422, {msg}, error_code='validation_error', errors={err_expr})"
+                    )
+                else:
+                    default_expr = repr(ff_spec.default) if ff_spec.has_default else "None"
+                    handler_lines.append(f"{indent}    {ff_var} = {default_expr}")
+                handler_lines.append(f"{indent}else:")
+                coerced_ff = _scalar_coercer_expr(
+                    ff_spec, f"_form_data[{ff_key!r}]", location="form"
+                )
+                handler_lines.append(f"{indent}    {ff_var} = {coerced_ff}")
+                call_args.append(f"{ff_spec.name}={ff_var}")
 
         if route_def.body_param is not None and body_adapter_name is not None:
             b_spec = route_def.body_param
@@ -1747,6 +2598,7 @@ def render_compiled_app_source(
             )
             inner = f"{fallback_prefix}    "
             fallback_call_args = list(call_args)
+            tx_session_var: str | None = None
             if has_ctrl_di:
                 ctrl_args: list[str] = []
                 for c_idx, c_spec in enumerate(route_def.controller_di_params):
@@ -1756,6 +2608,12 @@ def render_compiled_app_source(
                         f"{inner}{c_var} = cast({tok_expr}, await _req.resolve_token({tok_expr}))"
                     )
                     ctrl_args.append(f"{c_spec.name}={c_var}")
+                    if (
+                        route_def.transactional
+                        and route_def.transactional_session_source == "controller"
+                        and c_spec.name == route_def.transactional_session_param
+                    ):
+                        tx_session_var = c_var
                 handler_lines.append(f"{inner}_ctrl_inst = {handler_alias}({', '.join(ctrl_args)})")
 
             for d_idx, d_spec in enumerate(route_def.di_params):
@@ -1765,9 +2623,21 @@ def render_compiled_app_source(
                     f"{inner}{d_var} = cast({tok_expr}, await _req.resolve_token({tok_expr}))"
                 )
                 fallback_call_args.append(f"{d_spec.name}={d_var}")
+                if (
+                    route_def.transactional
+                    and route_def.transactional_session_source == "handler"
+                    and d_spec.name == route_def.transactional_session_param
+                ):
+                    tx_session_var = d_var
 
             joined_args = ", ".join(fallback_call_args)
-            if route_def.is_async:
+            if route_def.transactional and tx_session_var is not None:
+                handler_lines.append(f"{inner}async with transaction({tx_session_var}):")
+                handler_lines.append(
+                    f"{inner}    _result = await cast("
+                    f"'Awaitable[object]', {call_target}({joined_args}))"
+                )
+            elif route_def.is_async:
                 handler_lines.append(
                     f"{inner}_result = await cast("
                     f"'Awaitable[object]', {call_target}({joined_args}))"
@@ -1914,20 +2784,250 @@ def render_compiled_app_source(
                     ]
                 )
 
+        matcher_indent = "    " if uses_matcher_builder else ""
+        current_fn = fn_name
+
+        if route_def.server_cache is not None:
+            cache_var = f"_ROUTE_CACHE_{idx}"
+            cache_meta = route_def.server_cache
+            key_ok = (
+                cache_meta.key is None
+                or isinstance(cache_meta.key, str)
+                or _is_top_level_symbol(cache_meta.key)
+            )
+            cond_ok = cache_meta.condition is None or _is_top_level_symbol(cache_meta.condition)
+            if key_ok and cond_ok:
+                if cache_meta.key is None or isinstance(cache_meta.key, str):
+                    key_expr = repr(cache_meta.key)
+                else:
+                    assert cache_meta.key is not None
+                    key_expr = imports.add(cache_meta.key.__module__, cache_meta.key.__qualname__)
+                if cache_meta.condition is None:
+                    cond_expr = "None"
+                else:
+                    cond_expr = imports.add(
+                        cache_meta.condition.__module__,
+                        cache_meta.condition.__qualname__,
+                    )
+                adapter_lines.extend(
+                    [
+                        f"{cache_var} = ServerCacheMetadata(",
+                        f"    ttl={cache_meta.ttl!r},",
+                        f"    key={key_expr},",
+                        f"    vary={cache_meta.vary!r},",
+                        f"    namespace={cache_meta.namespace!r},",
+                        f"    condition={cond_expr},",
+                        ")",
+                    ]
+                )
+            elif (
+                route_def.router_module is not None
+                and route_def.router_name is not None
+                and route_def.router_entry_index is not None
+            ):
+                router_cache_alias = imports.add(route_def.router_module, route_def.router_name)
+                adapter_lines.append(
+                    f"{cache_var}: ServerCacheMetadata = "
+                    "resolve_server_cache_metadata_from_target("
+                    f"{router_cache_alias}.entry_handler({route_def.router_entry_index}))"
+                )
+            elif route_def.controller_cls is not None:
+                adapter_lines.append(
+                    f"{cache_var}: ServerCacheMetadata = "
+                    "resolve_server_cache_metadata_from_target("
+                    f"{handler_alias}, is_controller=True, "
+                    f"method_name={route_def.handler.__name__!r})"
+                )
+            else:
+                adapter_lines.append(
+                    f"{cache_var}: ServerCacheMetadata = "
+                    "resolve_server_cache_metadata_from_target("
+                    f"{handler_alias})"
+                )
+
+            cached_fn = f"_cached_route_{idx}"
+            default_ns = f"{route_def.handler_module}.{route_def.handler_qualname}"
+            matcher_lines.extend(
+                [
+                    f"{matcher_indent}{cached_fn} = wrap_route_handler_with_cache(",
+                    f"{matcher_indent}    {current_fn},",
+                    f"{matcher_indent}    {cache_var},",
+                    f"{matcher_indent}    cache_backend,",
+                    f"{matcher_indent}    cache_config,",
+                    f"{matcher_indent}    default_namespace={default_ns!r},",
+                    f"{matcher_indent})",
+                ]
+            )
+            current_fn = cached_fn
+
+        if route_csrf_active:
+            csrf_fn = f"_csrf_route_{idx}"
+            csrf_cfg_expr = "_DEFAULT_CSRF" if has_app_csrf else "_ROUTE_CSRF_DEFAULT"
+            matcher_lines.extend(
+                [
+                    f"{matcher_indent}{csrf_fn} = wrap_route_handler_with_csrf(",
+                    f"{matcher_indent}    {current_fn},",
+                    f"{matcher_indent}    {csrf_cfg_expr},",
+                    f"{matcher_indent}    max_body_bytes={max_body_bytes!r},",
+                    f"{matcher_indent}    render_mode={effective_mode!r},",
+                    f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
+                    f"{matcher_indent})",
+                ]
+            )
+            current_fn = csrf_fn
+
+        if route_def.rate_limits:
+            rl_var = f"_ROUTE_RL_{idx}"
+            all_rl_keys_importable = all(
+                isinstance(rule.key, str) or _is_top_level_symbol(rule.key)
+                for rule in route_def.rate_limits
+            )
+            if all_rl_keys_importable:
+                adapter_lines.append(f"{rl_var}: tuple[RateLimitMetadata, ...] = (")
+                for rule in route_def.rate_limits:
+                    if isinstance(rule.key, str):
+                        rl_key_expr = repr(rule.key)
+                    else:
+                        rl_key_expr = imports.add(rule.key.__module__, rule.key.__qualname__)
+                    adapter_lines.append(
+                        f"    RateLimitMetadata("
+                        f"requests={rule.requests!r}, "
+                        f"window_seconds={rule.window_seconds!r}, "
+                        f"key={rl_key_expr}, "
+                        f"scope_name={rule.scope_name!r}),"
+                    )
+                adapter_lines.append(")")
+            elif (
+                route_def.router_module is not None
+                and route_def.router_name is not None
+                and route_def.router_entry_index is not None
+            ):
+                router_rl_alias = imports.add(route_def.router_module, route_def.router_name)
+                adapter_lines.append(
+                    f"{rl_var}: tuple[RateLimitMetadata, ...] = "
+                    "resolve_rate_limit_metadata_from_target("
+                    f"{router_rl_alias}.entry_handler({route_def.router_entry_index}))"
+                )
+            elif route_def.controller_cls is not None:
+                adapter_lines.append(
+                    f"{rl_var}: tuple[RateLimitMetadata, ...] = "
+                    "resolve_rate_limit_metadata_from_target("
+                    f"{handler_alias}, is_controller=True, "
+                    f"method_name={route_def.handler.__name__!r})"
+                )
+            else:
+                adapter_lines.append(
+                    f"{rl_var}: tuple[RateLimitMetadata, ...] = "
+                    "resolve_rate_limit_metadata_from_target("
+                    f"{handler_alias})"
+                )
+
+            rl_fn = f"_rl_route_{idx}"
+            default_rl_scope = f"{route_def.method}:{route_def.normalized_path}"
+            matcher_lines.extend(
+                [
+                    f"{matcher_indent}{rl_fn} = wrap_route_handler_with_rate_limit(",
+                    f"{matcher_indent}    {current_fn},",
+                    f"{matcher_indent}    {rl_var},",
+                    f"{matcher_indent}    rate_limit_backend,",
+                    f"{matcher_indent}    rate_limit_config,",
+                    f"{matcher_indent}    default_scope={default_rl_scope!r},",
+                    f"{matcher_indent}    render_mode={effective_mode!r},",
+                    f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
+                    f"{matcher_indent})",
+                ]
+            )
+            current_fn = rl_fn
+
+        if route_needs_outer_auth:
+            assert effective_auth is not None
+            auth_fn = f"_auth_route_{idx}"
+            matcher_lines.extend(
+                [
+                    f"{matcher_indent}{auth_fn} = wrap_route_handler_with_auth(",
+                    f"{matcher_indent}    {current_fn},",
+                    f"{matcher_indent}    {effective_auth.scopes!r},",
+                    f"{matcher_indent}    www_authenticate={effective_auth.www_authenticate!r},",
+                    f"{matcher_indent}    render_mode={effective_mode!r},",
+                    f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
+                    f"{matcher_indent})",
+                ]
+            )
+            current_fn = auth_fn
+
+        if route_def.middlewares:
+            mw_var = f"_ROUTE_MW_{idx}"
+            if (
+                route_def.router_module is not None
+                and route_def.router_name is not None
+                and route_def.router_entry_index is not None
+            ):
+                router_mw_alias = imports.add(route_def.router_module, route_def.router_name)
+                adapter_lines.append(
+                    f"{mw_var}: tuple[Middleware, ...] = "
+                    f"{router_mw_alias}.entry_middlewares({route_def.router_entry_index})"
+                )
+            elif all(
+                isinstance(getattr(mw, "__module__", None), str)
+                and isinstance(getattr(mw, "__qualname__", None), str)
+                and "<locals>" not in str(getattr(mw, "__qualname__", ""))
+                and "." not in str(getattr(mw, "__qualname__", ""))
+                for mw in route_def.middlewares
+            ):
+                mw_syms = [
+                    imports.add(
+                        mw.__module__,
+                        mw.__qualname__,
+                    )
+                    for mw in route_def.middlewares
+                ]
+                adapter_lines.append(f"{mw_var}: tuple[Middleware, ...] = ({', '.join(mw_syms)},)")
+            elif route_def.controller_cls is not None:
+                adapter_lines.append(
+                    f"{mw_var}: tuple[Middleware, ...] = resolve_route_middlewares_from_targets("
+                    f"{handler_alias}, is_controller=True, "
+                    f"method_name={route_def.handler.__name__!r}, "
+                    f"route_method={route_def.method!r}, route_path={route_def.path!r})"
+                )
+            else:
+                adapter_lines.append(
+                    f"{mw_var}: tuple[Middleware, ...] = resolve_route_middlewares_from_targets("
+                    f"{handler_alias}, "
+                    f"route_method={route_def.method!r}, route_path={route_def.path!r})"
+                )
+
+            wrapped_fn = f"_wrapped_route_{idx}"
+            matcher_lines.extend(
+                [
+                    f"{matcher_indent}{wrapped_fn} = wrap_route_handler_with_middlewares(",
+                    f"{matcher_indent}    {current_fn},",
+                    f"{matcher_indent}    {mw_var},",
+                    f"{matcher_indent}    render_mode={effective_mode!r},",
+                    f"{matcher_indent}    set_render_mode={route_sets_render_ctx!r},",
+                    f"{matcher_indent})",
+                ]
+            )
+            current_fn = wrapped_fn
+
         matcher_lines.append(
-            f"{'    ' if has_di else ''}matcher.add("
-            f"{route_def.method!r}, {route_def.normalized_path!r}, {fn_name})"
+            f"{matcher_indent}matcher.add("
+            f"{route_def.method!r}, {route_def.normalized_path!r}, {current_fn})"
         )
 
     if ssg_pages:
-        ssg_fn_indent = "    " if has_di else ""
-        ssg_body_indent = "        " if has_di else "    "
+        ssg_fn_indent = "    " if uses_matcher_builder else ""
+        ssg_body_indent = "        " if uses_matcher_builder else "    "
         adapter_lines.append("_SSG_STATIC_FILES: tuple[Path, ...] = (")
         for rec in ssg_pages:
             adapter_lines.append(f"    Path({Path(rec.file_path).as_posix()!r}),")
         adapter_lines.append(")")
         for ssg_idx, rec in enumerate(ssg_pages):
             ssg_fn = f"_ssg_route_{ssg_idx}"
+            extra_hdrs = ssg_extra_headers_list[ssg_idx]
+            if extra_hdrs:
+                adapter_lines.append(
+                    f"_SSG_HEADERS_{ssg_idx}: tuple[ASGIHeader, ...] = {extra_hdrs!r}"
+                )
             handler_lines.extend(
                 [
                     f"{ssg_fn_indent}async def {ssg_fn}(",
@@ -1938,21 +3038,32 @@ def render_compiled_app_source(
                     f"{ssg_fn_indent}) -> None:",
                     f"{ssg_body_indent}del receive, path_params",
                     f"{ssg_body_indent}set_active_render_mode('ssg')",
+                    *(
+                        [
+                            f"{ssg_body_indent}send = wrap_send_with_default_headers("
+                            f"send, _SSG_HEADERS_{ssg_idx})"
+                        ]
+                        if extra_hdrs
+                        else []
+                    ),
                     f"{ssg_body_indent}await serve_static_file(",
                     f"{ssg_body_indent}    _SSG_STATIC_FILES[{ssg_idx}],",
                     f"{ssg_body_indent}    scope,",
                     f"{ssg_body_indent}    send,",
-                    f"{ssg_body_indent}    cache_control='public, max-age=3600',",
+                    f"{ssg_body_indent}    cache_control={ssg_cache_control_list[ssg_idx]!r},",
                     f"{ssg_body_indent})",
                     "",
                 ]
             )
             matcher_lines.append(
-                f"{'    ' if has_di else ''}matcher.add('GET', {rec.url_path!r}, {ssg_fn})"
+                f"{'    ' if uses_matcher_builder else ''}"
+                f"matcher.add('GET', {rec.url_path!r}, {ssg_fn})"
             )
 
     app_option_lines: list[str] = []
     shetab_ctor_extra_args: list[str] = []
+    if effective_require_auth:
+        shetab_ctor_extra_args.append("require_auth_by_default=True")
     if app_settings is not None:
         if app_settings.cors is not None:
             cors_cfg = app_settings.cors
@@ -2001,6 +3112,28 @@ def render_compiled_app_source(
                 app_option_lines.append(f"    {expr},")
             app_option_lines.append(")")
             shetab_ctor_extra_args.append("middlewares=_DEFAULT_MIDDLEWARES")
+        if app_settings.csrf is not None:
+            c_cfg = app_settings.csrf
+            app_option_lines.extend(
+                [
+                    "_DEFAULT_CSRF = CSRFConfig(",
+                    f"    cookie_name={c_cfg.cookie_name!r},",
+                    f"    header_name={c_cfg.header_name!r},",
+                    f"    form_field={c_cfg.form_field!r},",
+                    f"    cookie_path={c_cfg.cookie_path!r},",
+                    f"    cookie_domain={c_cfg.cookie_domain!r},",
+                    f"    cookie_secure={c_cfg.cookie_secure!r},",
+                    f"    cookie_httponly={c_cfg.cookie_httponly!r},",
+                    f"    cookie_samesite={c_cfg.cookie_samesite!r},",
+                    f"    cookie_max_age={c_cfg.cookie_max_age!r},",
+                    f"    exempt_methods={c_cfg.exempt_methods!r},",
+                    f"    token_bytes={c_cfg.token_bytes!r},",
+                    ")",
+                ]
+            )
+            shetab_ctor_extra_args.append("csrf=_DEFAULT_CSRF")
+    if needs_standalone_csrf_default:
+        app_option_lines.append("_ROUTE_CSRF_DEFAULT = CSRFConfig()")
     if has_rendering_config:
         app_option_lines.append(
             f"_DEFAULT_RENDERING = RenderingConfig(default_mode={default_render_mode!r})"
@@ -2122,6 +3255,13 @@ def render_compiled_app_source(
             "_DYNAMIC_SSG_ENGINE = DynamicSSGEngine(render_registry=_SSG_RENDER_REGISTRY)"
         )
 
+    sorted_startup_hooks = sort_lifecycle_hooks(startup_hooks, phase="startup")
+    sorted_shutdown_hooks = sort_lifecycle_hooks(shutdown_hooks, phase="shutdown")
+    startup_hook_syms = [imports.add(h.__module__, h.__qualname__) for h in sorted_startup_hooks]
+    shutdown_hook_syms = [
+        imports.add(h.__module__, h.__qualname__) for h in reversed(sorted_shutdown_hooks)
+    ]
+
     lines.extend(imports.render_imports())
     lines.append("")
     if app_option_lines:
@@ -2135,7 +3275,14 @@ def render_compiled_app_source(
 
     extra_kwargs_multiline = [f"        {arg}," for arg in shetab_ctor_extra_args]
 
-    if not has_di:
+    default_cfg_kwargs: list[str] = []
+    if effective_require_auth:
+        default_cfg_kwargs.append("require_auth_by_default=True")
+    if effective_trusted_proxies:
+        default_cfg_kwargs.append(f"trusted_proxies={effective_trusted_proxies!r}")
+    resolved_cfg_default_expr = f"ShetabConfig({', '.join(default_cfg_kwargs)})"
+
+    if not uses_matcher_builder:
         lines.extend(handler_lines)
         lines.append("matcher: RouteMatcher[_RouteHandler] = RouteMatcher()")
         lines.extend(matcher_lines)
@@ -2189,11 +3336,61 @@ def render_compiled_app_source(
                 "    raise HTTPException(404, 'Not Found', error_code='not_found')",
                 "",
                 "",
-                "def create_compiled_app(config: ShetabConfig | None = None) -> Shetab:",
+                "def create_compiled_app(",
+                "    config: ShetabConfig | None = None,",
+                "    *,",
+                "    cache_config: CacheConfig | None = None,",
+                "    cache_backend: CacheBackend | None = None,",
+                "    rate_limit_config: RateLimitConfig | None = None,",
+                "    rate_limit_backend: RateLimitBackend | None = None,",
+                "    storage_config: StorageConfig | None = None,",
+                "    storage_backend: StorageBackend | None = None,",
+                ") -> Shetab:",
                 '    """Instantiate a Shetab application backed by precompiled AOT handlers."""',
+                *(
+                    [
+                        "    resolved_config = (",
+                        f"        config if config is not None else {resolved_cfg_default_expr}",
+                        "    )",
+                    ]
+                    if default_cfg_kwargs
+                    else ["    resolved_config = config"]
+                ),
+                "    resolved_cache_config = (",
+                "        cache_config if cache_config is not None else CacheConfig()",
+                "    )",
+                "    resolved_cache_backend = (",
+                "        cache_backend",
+                "        if cache_backend is not None",
+                "        else create_cache_backend(resolved_cache_config)",
+                "    )",
+                "    resolved_rl_config = (",
+                "        rate_limit_config if rate_limit_config is not None else RateLimitConfig()",
+                "    )",
+                "    resolved_rl_backend = (",
+                "        rate_limit_backend",
+                "        if rate_limit_backend is not None",
+                "        else create_rate_limit_backend(",
+                "            resolved_rl_config, cache_backend=resolved_cache_backend",
+                "        )",
+                "    )",
+                "    resolved_storage_config = (",
+                "        storage_config if storage_config is not None else StorageConfig()",
+                "    )",
+                "    resolved_storage_backend = (",
+                "        storage_backend",
+                "        if storage_backend is not None",
+                "        else create_storage_backend(resolved_storage_config)",
+                "    )",
                 "    compiled_app = Shetab(",
-                "        config=config,",
+                "        config=resolved_config,",
                 "        http_handler=_compiled_http_handler,",
+                "        cache=resolved_cache_config,",
+                "        cache_backend=resolved_cache_backend,",
+                "        rate_limit=resolved_rl_config,",
+                "        rate_limit_backend=resolved_rl_backend,",
+                "        storage=resolved_storage_config,",
+                "        storage_backend=resolved_storage_backend,",
                 *extra_kwargs_multiline,
                 "    )",
                 *(
@@ -2204,6 +3401,8 @@ def render_compiled_app_source(
                     if resolved_react is not None and has_runtime_react
                     else []
                 ),
+                *[f"    compiled_app.on_startup({sym})" for sym in startup_hook_syms],
+                *[f"    compiled_app.on_shutdown({sym})" for sym in shutdown_hook_syms],
                 "    return compiled_app",
                 "",
                 "",
@@ -2212,10 +3411,29 @@ def render_compiled_app_source(
             ]
         )
     else:
-        lines.extend(di_lines)
+        if has_di:
+            lines.extend(di_lines)
+        matcher_params_list: list[str] = []
+        matcher_args_list: list[str] = []
+        if has_di:
+            matcher_params_list.append("container: DIContainer")
+            matcher_args_list.append("container")
+        if has_cached_routes:
+            matcher_params_list.extend(["cache_config: CacheConfig", "cache_backend: CacheBackend"])
+            matcher_args_list.extend(["resolved_cache_config", "resolved_cache_backend"])
+        if has_rate_limited_routes:
+            matcher_params_list.extend(
+                [
+                    "rate_limit_config: RateLimitConfig",
+                    "rate_limit_backend: RateLimitBackend",
+                ]
+            )
+            matcher_args_list.extend(["resolved_rl_config", "resolved_rl_backend"])
+        matcher_sig = ", ".join(matcher_params_list)
+        matcher_call_args = ", ".join(matcher_args_list)
         lines.extend(
             [
-                "def _build_matcher(container: DIContainer) -> RouteMatcher[_RouteHandler]:",
+                f"def _build_matcher({matcher_sig}) -> RouteMatcher[_RouteHandler]:",
                 "    matcher: RouteMatcher[_RouteHandler] = RouteMatcher()",
             ]
         )
@@ -2226,11 +3444,64 @@ def render_compiled_app_source(
                 "    return matcher",
                 "",
                 "",
-                "def create_compiled_app(config: ShetabConfig | None = None) -> Shetab:",
-                '    """Instantiate a Shetab app backed by precompiled AOT handlers and DI."""',
-                "    resolved_config = config if config is not None else ShetabConfig()",
-                "    container = DIContainer(_build_di_graph(resolved_config))",
-                "    matcher = _build_matcher(container)",
+                "def create_compiled_app(",
+                "    config: ShetabConfig | None = None,",
+                "    *,",
+                "    cache_config: CacheConfig | None = None,",
+                "    cache_backend: CacheBackend | None = None,",
+                "    rate_limit_config: RateLimitConfig | None = None,",
+                "    rate_limit_backend: RateLimitBackend | None = None,",
+                "    storage_config: StorageConfig | None = None,",
+                "    storage_backend: StorageBackend | None = None,",
+                ") -> Shetab:",
+                '    """Instantiate a Shetab app backed by precompiled AOT handlers."""',
+                "    resolved_config = (",
+                f"        config if config is not None else {resolved_cfg_default_expr}",
+                "    )",
+                "    resolved_cache_config = (",
+                "        cache_config if cache_config is not None else CacheConfig()",
+                "    )",
+                "    resolved_cache_backend = (",
+                "        cache_backend",
+                "        if cache_backend is not None",
+                "        else create_cache_backend(resolved_cache_config)",
+                "    )",
+                "    resolved_rl_config = (",
+                "        rate_limit_config if rate_limit_config is not None else RateLimitConfig()",
+                "    )",
+                "    resolved_rl_backend = (",
+                "        rate_limit_backend",
+                "        if rate_limit_backend is not None",
+                "        else create_rate_limit_backend(",
+                "            resolved_rl_config, cache_backend=resolved_cache_backend",
+                "        )",
+                "    )",
+                "    resolved_storage_config = (",
+                "        storage_config if storage_config is not None else StorageConfig()",
+                "    )",
+                "    resolved_storage_backend = (",
+                "        storage_backend",
+                "        if storage_backend is not None",
+                "        else create_storage_backend(resolved_storage_config)",
+                "    )",
+                *(
+                    [
+                        "    container = DIContainer(",
+                        "        _build_di_graph(",
+                        "            resolved_config,",
+                        "            resolved_cache_config,",
+                        "            resolved_cache_backend,",
+                        "            resolved_rl_config,",
+                        "            resolved_rl_backend,",
+                        "            resolved_storage_config,",
+                        "            resolved_storage_backend,",
+                        "        )",
+                        "    )",
+                    ]
+                    if has_di
+                    else []
+                ),
+                f"    matcher = _build_matcher({matcher_call_args})",
                 "",
                 "    async def _compiled_http_handler(",
                 "        scope: HTTPScope,",
@@ -2281,7 +3552,13 @@ def render_compiled_app_source(
                 "    compiled_app = Shetab(",
                 "        config=resolved_config,",
                 "        http_handler=_compiled_http_handler,",
-                "        container=container,",
+                *(["        container=container,"] if has_di else []),
+                "        cache=resolved_cache_config,",
+                "        cache_backend=resolved_cache_backend,",
+                "        rate_limit=resolved_rl_config,",
+                "        rate_limit_backend=resolved_rl_backend,",
+                "        storage=resolved_storage_config,",
+                "        storage_backend=resolved_storage_backend,",
                 *extra_kwargs_multiline,
                 "    )",
                 *(
@@ -2292,6 +3569,8 @@ def render_compiled_app_source(
                     if resolved_react is not None and has_runtime_react
                     else []
                 ),
+                *[f"    compiled_app.on_startup({sym})" for sym in startup_hook_syms],
+                *[f"    compiled_app.on_shutdown({sym})" for sym in shutdown_hook_syms],
                 "    return compiled_app",
                 "",
                 "",
@@ -2354,6 +3633,8 @@ def render_manifest_json(
     file_routes: Sequence[dict[str, object]] = (),
     images: ImageManifest | None = None,
     ssg_pages: Sequence[SSGPageRecord] = (),
+    startup_hooks: Sequence[LifecycleHook] = (),
+    shutdown_hooks: Sequence[LifecycleHook] = (),
 ) -> str:
     """Render deterministic static route and DI manifest JSON using relative paths only."""
     routes = registry.freeze()
@@ -2384,10 +3665,53 @@ def render_manifest_json(
                 "tags": list(route_def.tags),
                 "handler": f"{route_def.handler_module}:{route_def.handler_qualname}",
                 "path_params": [p.name for p in route_def.path_params],
-                "query_params": [q.name for q in route_def.query_params],
+                "query_params": [q.alias or q.name for q in route_def.query_params],
                 "di_params": [token_label(d.annotation) for d in route_def.di_params],
                 "has_body": route_def.body_param is not None,
+                "has_multipart": bool(route_def.file_params),
+                "file_params": [f.alias or f.name for f in route_def.file_params],
                 "render_mode": route_def.render_mode or "json",
+                "version": route_def.version,
+                "include_in_schema": route_def.include_in_schema,
+                "responses": [r.status_code for r in route_def.responses],
+                "auth": (
+                    {
+                        "scopes": list(route_def.auth.scopes),
+                        "www_authenticate": route_def.auth.www_authenticate,
+                    }
+                    if route_def.auth is not None
+                    else None
+                ),
+                "is_public": route_def.is_public,
+                "middleware_count": len(route_def.middlewares),
+                "cache_control": (
+                    route_def.cache_control.header_value
+                    if route_def.cache_control is not None
+                    else None
+                ),
+                "response_headers": {
+                    k.decode("ascii"): v.decode("latin-1") for k, v in route_def.response_headers
+                },
+                "server_cache": (
+                    {
+                        "ttl": route_def.server_cache.ttl,
+                        "namespace": route_def.server_cache.namespace,
+                        "vary": list(route_def.server_cache.vary),
+                    }
+                    if route_def.server_cache is not None
+                    else None
+                ),
+                "rate_limits": [
+                    {
+                        "requests": rl.requests,
+                        "window_seconds": rl.window_seconds,
+                        "key": rl.key if isinstance(rl.key, str) else "callable",
+                        "scope_name": rl.scope_name,
+                    }
+                    for rl in route_def.rate_limits
+                ],
+                "csrf": route_def.csrf_required,
+                "transactional": route_def.transactional,
                 "source_file": route_def.source_file,
             }
             for route_def in routes
@@ -2413,6 +3737,12 @@ def render_manifest_json(
             }
             for rec in ssg_pages
         ]
+    sorted_startup = sort_lifecycle_hooks(startup_hooks, phase="startup")
+    sorted_shutdown = sort_lifecycle_hooks(shutdown_hooks, phase="shutdown")
+    if sorted_startup:
+        payload["startup_hooks"] = [f"{h.__module__}:{h.__qualname__}" for h in sorted_startup]
+    if sorted_shutdown:
+        payload["shutdown_hooks"] = [f"{h.__module__}:{h.__qualname__}" for h in sorted_shutdown]
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -2430,6 +3760,8 @@ def build_compiled_artifacts(
     frontend_bundler: FrontendBundler | None = None,
     images_config: ImageConfig | None = None,
     build_ssg: bool = True,
+    startup_hooks: Sequence[LifecycleHook] = (),
+    shutdown_hooks: Sequence[LifecycleHook] = (),
 ) -> BuildArtifactResult:
     """Write compiled_app.py, manifest.json, types.ts, and openapi.json into *output_dir*."""
     routes = registry.freeze()
@@ -2589,6 +3921,8 @@ def build_compiled_artifacts(
         images_config=resolved_images,
         image_manifest_path=image_manifest_path_str,
         ssg_pages=ssg_records,
+        startup_hooks=startup_hooks,
+        shutdown_hooks=shutdown_hooks,
     )
     manifest_source = render_manifest_json(
         registry,
@@ -2598,9 +3932,17 @@ def build_compiled_artifacts(
         file_routes=file_routes_payload,
         images=image_manifest,
         ssg_pages=ssg_records,
+        startup_hooks=startup_hooks,
+        shutdown_hooks=shutdown_hooks,
     )
     types_source = render_typescript_definitions(registry)
-    openapi_source = render_openapi_json(registry)
+    effective_require_auth = (
+        app_settings.require_auth_by_default if app_settings is not None else False
+    )
+    openapi_source = render_openapi_json(
+        registry,
+        require_auth_by_default=effective_require_auth,
+    )
 
     compiled_app_path.write_text(compiled_source, encoding="utf-8")
     manifest_path.write_text(manifest_source, encoding="utf-8")

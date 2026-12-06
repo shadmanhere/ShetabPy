@@ -58,9 +58,7 @@ def parse_module_spec(raw_name: str) -> ModuleSpec:
     if not cleaned:
         raise CLIError("Module name must not be empty.")
     if "\\" in cleaned or cleaned.startswith("/") or Path(cleaned).is_absolute():
-        raise CLIError(
-            f"Module name {raw_name!r} must be a relative name or slash-separated path."
-        )
+        raise CLIError(f"Module name {raw_name!r} must be a relative name or slash-separated path.")
 
     raw_parts = cleaned.split("/")
     segments: list[str] = []

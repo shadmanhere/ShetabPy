@@ -100,9 +100,7 @@ class HTTPException(ShetabError):
         self.detail = detail
         self.headers = validated_headers
         self.error_code = error_code
-        self.errors: tuple[FieldError, ...] | None = (
-            tuple(errors) if errors is not None else None
-        )
+        self.errors: tuple[FieldError, ...] | None = tuple(errors) if errors is not None else None
 
 
 class FieldError(BaseModel):
