@@ -208,6 +208,8 @@ def collect_models_and_enums(
                     enums_seen,
                     models_seen,
                 )
+            for ff_spec in route_def.form_fields:
+                _collect_from_annotation(ff_spec.annotation, enums_seen, models_seen)
             if route_def.return_annotation is not inspect.Signature.empty and not _is_response_type(
                 route_def.return_annotation
             ):
@@ -285,8 +287,12 @@ def render_api_routes_interface(registry: RouteRegistry) -> str:
         query_ts = _render_params_object(route_def.query_params)
         if route_def.body_param is not None:
             body_ts = annotation_to_ts(route_def.body_param.annotation)
+        elif route_def.file_params:
+            body_ts = "FormData"
         elif route_def.form_param is not None:
             body_ts = annotation_to_ts(route_def.form_param.annotation)
+        elif route_def.form_fields:
+            body_ts = _render_params_object(route_def.form_fields)
         else:
             body_ts = "never"
         resp_ts = _render_route_response_ts(route_def)

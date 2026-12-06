@@ -23,7 +23,13 @@ from shetabpy.http.middleware import (
     build_middleware_chain,
     get_middleware_metadata,
 )
-from shetabpy.http.params import Cookie, Form, Header, Query
+from shetabpy.http.multipart import (
+    MultipartFormData,
+    UploadedFile,
+    parse_multipart_stream,
+    sanitize_filename,
+)
+from shetabpy.http.params import Cookie, File, Form, Header, Query
 from shetabpy.http.rate_limit import (
     CacheRateLimitBackend,
     NoopRateLimitBackend,
@@ -74,6 +80,7 @@ __all__ = [
     "Csrf",
     "CsrfDecorator",
     "CsrfExempt",
+    "File",
     "Form",
     "HTMLResponse",
     "Header",
@@ -81,6 +88,7 @@ __all__ = [
     "JSONResponse",
     "Middleware",
     "MiddlewareDecorator",
+    "MultipartFormData",
     "MutableHeaders",
     "NoopRateLimitBackend",
     "PlainTextResponse",
@@ -98,6 +106,7 @@ __all__ = [
     "SameSite",
     "SecurityHeadersConfig",
     "StreamingResponse",
+    "UploadedFile",
     "UseMiddleware",
     "auth_middleware",
     "body_size_limit_middleware",
@@ -113,7 +122,9 @@ __all__ = [
     "get_middleware_metadata",
     "is_public_target",
     "parse_cookies",
+    "parse_multipart_stream",
     "require_auth",
     "resolve_client_ip",
+    "sanitize_filename",
     "security_headers_middleware",
 ]

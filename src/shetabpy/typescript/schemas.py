@@ -190,6 +190,70 @@ def generate_openapi_schema(
                     "application/json": {"schema": body_schema},
                 },
             }
+        elif route_def.file_params or route_def.form_fields:
+            req_properties: dict[str, object] = {}
+            req_required: list[str] = []
+            if route_def.form_param is not None:
+                base_form_schema = _schema_for_annotation(
+                    route_def.form_param.annotation,
+                    components_schemas,
+                )
+                if "$ref" in base_form_schema and isinstance(base_form_schema["$ref"], str):
+                    ref_name = base_form_schema["$ref"].rsplit("/", 1)[-1]
+                    base_form_schema = components_schemas.get(ref_name, {})
+                raw_props = base_form_schema.get("properties")
+                if isinstance(raw_props, dict):
+                    for k, v in cast("dict[str, object]", raw_props).items():
+                        req_properties[k] = v
+                raw_req = base_form_schema.get("required")
+                if isinstance(raw_req, list) and route_def.form_param.required:
+                    for item in cast("list[object]", raw_req):
+                        if isinstance(item, str) and item not in req_required:
+                            req_required.append(item)
+
+            for ff_spec in route_def.form_fields:
+                ff_key = ff_spec.alias or ff_spec.name
+                req_properties[ff_key] = _schema_for_annotation(
+                    ff_spec.annotation,
+                    components_schemas,
+                )
+                if ff_spec.required and ff_key not in req_required:
+                    req_required.append(ff_key)
+
+            for f_spec in route_def.file_params:
+                f_key = f_spec.alias or f_spec.name
+                if f_spec.is_multi:
+                    req_properties[f_key] = {
+                        "type": "array",
+                        "items": {"type": "string", "format": "binary"},
+                    }
+                else:
+                    req_properties[f_key] = {"type": "string", "format": "binary"}
+                if f_spec.required and f_key not in req_required:
+                    req_required.append(f_key)
+
+            body_obj_schema: dict[str, object] = {
+                "type": "object",
+                "properties": req_properties,
+            }
+            if req_required:
+                body_obj_schema["required"] = req_required
+            media_type = (
+                "multipart/form-data"
+                if route_def.file_params
+                else "application/x-www-form-urlencoded"
+            )
+            any_required = (
+                any(f.required for f in route_def.file_params)
+                or any(ff.required for ff in route_def.form_fields)
+                or (route_def.form_param is not None and route_def.form_param.required)
+            )
+            operation["requestBody"] = {
+                "required": any_required,
+                "content": {
+                    media_type: {"schema": body_obj_schema},
+                },
+            }
         elif route_def.form_param is not None:
             form_schema = _schema_for_annotation(
                 route_def.form_param.annotation,
@@ -241,7 +305,11 @@ def generate_openapi_schema(
             }
 
         has_validation_inputs = bool(
-            parameters or route_def.body_param is not None or route_def.form_param is not None
+            parameters
+            or route_def.body_param is not None
+            or route_def.form_param is not None
+            or route_def.form_fields
+            or route_def.file_params
         )
         if has_validation_inputs and status_key != "422":
             needs_error_schema = True
@@ -253,7 +321,7 @@ def generate_openapi_schema(
                     },
                 },
             }
-        if route_def.body_param is not None and status_key != "400":
+        if (route_def.body_param is not None or route_def.file_params) and status_key != "400":
             needs_error_schema = True
             responses["400"] = {
                 "description": "Bad Request",

@@ -86,6 +86,7 @@ from shetabpy.rendering.templates.engine import JinjaTemplateEngine, TemplateCon
 from shetabpy.rendering.types import RenderingConfig
 from shetabpy.routing.registry import RouteRegistry
 from shetabpy.routing.router import Router
+from shetabpy.storage import StorageBackend, StorageConfig, create_storage_backend
 
 ASGIExceptionHandler = Callable[[HTTPScope, Exception, Send], Awaitable[None]]
 RequestExceptionHandler = Callable[[Request, Exception], Awaitable[object] | object]
@@ -192,6 +193,8 @@ class Shetab:
         cache_backend: CacheBackend | None = None,
         rate_limit: RateLimitConfig | None = None,
         rate_limit_backend: RateLimitBackend | None = None,
+        storage: StorageConfig | None = None,
+        storage_backend: StorageBackend | None = None,
         csrf: CSRFConfig | None = None,
         require_auth_by_default: bool | None = None,
         auto_discover: bool = True,
@@ -240,9 +243,7 @@ class Shetab:
         self._images_config: ImageConfig | None = images
         self._cache_config: CacheConfig = cache if cache is not None else CacheConfig()
         self._cache_backend: CacheBackend = (
-            cache_backend
-            if cache_backend is not None
-            else create_cache_backend(self._cache_config)
+            cache_backend if cache_backend is not None else create_cache_backend(self._cache_config)
         )
         self._rate_limit_config: RateLimitConfig = (
             rate_limit if rate_limit is not None else RateLimitConfig()
@@ -254,6 +255,12 @@ class Shetab:
                 self._rate_limit_config,
                 cache_backend=self._cache_backend,
             )
+        )
+        self._storage_config: StorageConfig = storage if storage is not None else StorageConfig()
+        self._storage_backend: StorageBackend = (
+            storage_backend
+            if storage_backend is not None
+            else create_storage_backend(self._storage_config)
         )
         self._csrf_config: CSRFConfig | None = csrf
         self._react_pool: NodeSSRPool | None = None
@@ -276,12 +283,22 @@ class Shetab:
             self.container.graph.add_instance(
                 RateLimitBackend, self._rate_limit_backend, replace=True
             )
+        if self.container.graph.get(StorageConfig) is None:
+            self.container.graph.add_instance(StorageConfig, self._storage_config, replace=True)
+        if self.container.graph.get(StorageBackend) is None:
+            self.container.graph.add_instance(StorageBackend, self._storage_backend, replace=True)
 
         async def _cache_startup() -> None:
             await self._cache_backend.startup()
 
         async def _rl_startup() -> None:
             await self._rate_limit_backend.startup()
+
+        async def _storage_startup() -> None:
+            await self._storage_backend.startup()
+
+        async def _storage_shutdown() -> None:
+            await self._storage_backend.shutdown()
 
         async def _rl_shutdown() -> None:
             await self._rate_limit_backend.shutdown()
@@ -297,8 +314,10 @@ class Shetab:
 
         self.lifecycle.on_startup(_cache_startup)
         self.lifecycle.on_startup(_rl_startup)
+        self.lifecycle.on_startup(_storage_startup)
         self.lifecycle.on_startup(_di_startup)
         self.lifecycle.on_shutdown(_di_shutdown)
+        self.lifecycle.on_shutdown(_storage_shutdown)
         self.lifecycle.on_shutdown(_rl_shutdown)
         self.lifecycle.on_shutdown(_cache_shutdown)
 
@@ -372,6 +391,8 @@ class Shetab:
             cache_backend=self._cache_backend,
             rate_limit_config=self._rate_limit_config,
             rate_limit_backend=self._rate_limit_backend,
+            storage_config=self._storage_config,
+            storage_backend=self._storage_backend,
         )
         self.container.graph = di_graph
         needs_template_engine = (
@@ -469,6 +490,16 @@ class Shetab:
     def rate_limit_backend(self) -> RateLimitBackend:
         """Return the RateLimitBackend instance configured on this application."""
         return self._rate_limit_backend
+
+    @property
+    def storage_config(self) -> StorageConfig:
+        """Return the StorageConfig configured on this application."""
+        return self._storage_config
+
+    @property
+    def storage_backend(self) -> StorageBackend:
+        """Return the StorageBackend instance configured on this application."""
+        return self._storage_backend
 
     @property
     def csrf_config(self) -> CSRFConfig | None:

@@ -60,6 +60,7 @@ from shetabpy.exceptions import (
 )
 from shetabpy.http.headers import Headers, parse_cookies
 from shetabpy.http.middleware import Middleware, build_middleware_chain, get_middleware_metadata
+from shetabpy.http.multipart import MultipartFormData, bind_file_param, parse_multipart_stream
 from shetabpy.http.request import Request
 from shetabpy.http.response import Response
 from shetabpy.http.security import require_auth
@@ -105,6 +106,7 @@ if TYPE_CHECKING:
     from shetabpy.cache import CacheBackend, CacheConfig
     from shetabpy.http.csrf import CSRFConfig
     from shetabpy.http.rate_limit import RateLimitBackend, RateLimitConfig
+    from shetabpy.storage import StorageBackend, StorageConfig
 
 _TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "t", "yes", "y", "on"})
 _FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "f", "no", "n", "off"})
@@ -367,6 +369,26 @@ async def read_form_body(
     return await Request(scope, receive, max_body_bytes=max_bytes).form()
 
 
+async def parse_route_multipart(
+    scope: HTTPScope,
+    receive: Receive,
+    *,
+    max_body_bytes: int = 1_048_576,
+    allow_urlencoded: bool = False,
+) -> MultipartFormData:
+    """Parse multipart/form-data (or urlencoded fallback when all file params are optional)."""
+    content_type = parse_header_map(scope).get("content-type", "")
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if allow_urlencoded and media_type == "application/x-www-form-urlencoded":
+        fields = await Request(scope, receive, max_body_bytes=max_body_bytes).form_multi()
+        return MultipartFormData(fields=fields, files={})
+    return await parse_multipart_stream(
+        content_type,
+        receive,
+        max_body_bytes=max_body_bytes,
+    )
+
+
 async def read_request_body(receive: Receive, *, max_bytes: int = 1_048_576) -> bytes:
     """Read an ASGI HTTP request body while enforcing *max_bytes*."""
     chunks: list[bytes] = []
@@ -459,6 +481,8 @@ def build_di_graph(
     cache_backend: CacheBackend | None = None,
     rate_limit_config: RateLimitConfig | None = None,
     rate_limit_backend: RateLimitBackend | None = None,
+    storage_config: StorageConfig | None = None,
+    storage_backend: StorageBackend | None = None,
     existing_graph: DependencyGraph | None = None,
     discovered: DiscoveryResult | None = None,
 ) -> DependencyGraph:
@@ -469,6 +493,7 @@ def build_di_graph(
         RateLimitConfig,
         create_rate_limit_backend,
     )
+    from shetabpy.storage import StorageBackend, StorageConfig, create_storage_backend
 
     graph = existing_graph if existing_graph is not None else DependencyGraph()
     resolved_config = config if config is not None else ShetabConfig()
@@ -504,6 +529,17 @@ def build_di_graph(
             )
         )
         graph.add_instance(RateLimitBackend, resolved_rl_backend, replace=True)
+
+    resolved_storage_cfg = storage_config if storage_config is not None else StorageConfig()
+    if graph.get(StorageConfig) is None:
+        graph.add_instance(StorageConfig, resolved_storage_cfg, replace=True)
+    if graph.get(StorageBackend) is None:
+        resolved_storage_backend = (
+            storage_backend
+            if storage_backend is not None
+            else create_storage_backend(resolved_storage_cfg)
+        )
+        graph.add_instance(StorageBackend, resolved_storage_backend, replace=True)
 
     scan_result = (
         discovered if discovered is not None else (discover_from_modules(scan) if scan else None)
@@ -559,6 +595,8 @@ def build_application_bundle(
     cache_backend: CacheBackend | None = None,
     rate_limit_config: RateLimitConfig | None = None,
     rate_limit_backend: RateLimitBackend | None = None,
+    storage_config: StorageConfig | None = None,
+    storage_backend: StorageBackend | None = None,
 ) -> ApplicationBundle:
     """Discover routes, DI graph, and app-level HTTP/security settings in one pass."""
     discovered = discover_from_modules(scan) if scan else None
@@ -600,6 +638,8 @@ def build_application_bundle(
         cache_backend=cache_backend,
         rate_limit_config=rate_limit_config,
         rate_limit_backend=rate_limit_backend,
+        storage_config=storage_config,
+        storage_backend=storage_backend,
         discovered=discovered,
     )
     return ApplicationBundle(registry=registry, di_graph=di_graph, app_settings=app_settings)
@@ -619,6 +659,8 @@ def build_application_components(
     cache_backend: CacheBackend | None = None,
     rate_limit_config: RateLimitConfig | None = None,
     rate_limit_backend: RateLimitBackend | None = None,
+    storage_config: StorageConfig | None = None,
+    storage_backend: StorageBackend | None = None,
 ) -> tuple[RouteRegistry, DependencyGraph]:
     """Perform single-pass discovery and build validated RouteRegistry + DependencyGraph."""
     bundle = build_application_bundle(
@@ -634,6 +676,8 @@ def build_application_components(
         cache_backend=cache_backend,
         rate_limit_config=rate_limit_config,
         rate_limit_backend=rate_limit_backend,
+        storage_config=storage_config,
+        storage_backend=storage_backend,
     )
     return (bundle.registry, bundle.di_graph)
 
@@ -881,6 +925,8 @@ def _build_specialized_route_handler(
     cookie_params_spec = route_def.cookie_params
     request_param_spec = route_def.request_param
     form_param_spec = route_def.form_param
+    form_fields_spec = route_def.form_fields
+    file_params_spec = route_def.file_params
     di_params_spec = route_def.di_params
     ctrl_di_params_spec = route_def.controller_di_params
     controller_cls = route_def.controller_cls
@@ -895,6 +941,8 @@ def _build_specialized_route_handler(
         or cookie_params_spec
         or request_param_spec is not None
         or form_param_spec is not None
+        or form_fields_spec
+        or file_params_spec
         or body_param_spec is not None
     )
     adapter = response_adapter if response_adapter is not None else fallback_adapter
@@ -976,6 +1024,7 @@ def _build_specialized_route_handler(
         scope: HTTPScope,
         receive: Receive,
         path_params: dict[str, str],
+        multipart_data: MultipartFormData | None = None,
     ) -> dict[str, object]:
         kwargs: dict[str, object] = {}
 
@@ -1085,23 +1134,70 @@ def _build_specialized_route_handler(
             )
             kwargs[request_param_spec.name] = req_obj
 
-        if form_param_spec is not None and form_adapter is not None:
-            form_req = req_obj or Request(scope, receive, max_body_bytes=max_body_bytes)
-            form_data = await form_req.form()
-            if not form_data and form_param_spec.required:
-                try:
-                    kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
-                except ValidationError as exc:
-                    raise validation_http_exception(exc, source="form") from exc
-            elif not form_data:
-                kwargs[form_param_spec.name] = (
-                    form_param_spec.default if form_param_spec.has_default else None
+        if file_params_spec:
+            assert multipart_data is not None
+            for f_spec in file_params_spec:
+                f_key = f_spec.alias or f_spec.name
+                kwargs[f_spec.name] = bind_file_param(
+                    multipart_data,
+                    name=f_spec.name,
+                    wire_name=f_key,
+                    is_multi=f_spec.is_multi,
+                    required=f_spec.required,
+                    has_default=f_spec.has_default,
+                    default=f_spec.default,
+                    max_bytes=f_spec.max_bytes,
+                    allowed_types=f_spec.allowed_types,
                 )
+
+        if form_param_spec is not None or form_fields_spec:
+            if multipart_data is not None:
+                form_data = multipart_data.field_map()
             else:
-                try:
-                    kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
-                except ValidationError as exc:
-                    raise validation_http_exception(exc, source="form") from exc
+                form_req = req_obj or Request(scope, receive, max_body_bytes=max_body_bytes)
+                form_data = await form_req.form()
+
+            if form_param_spec is not None and form_adapter is not None:
+                if not form_data and form_param_spec.required:
+                    try:
+                        kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
+                    except ValidationError as exc:
+                        raise validation_http_exception(exc, source="form") from exc
+                elif not form_data:
+                    kwargs[form_param_spec.name] = (
+                        form_param_spec.default if form_param_spec.has_default else None
+                    )
+                else:
+                    try:
+                        kwargs[form_param_spec.name] = form_adapter.validate_python(form_data)
+                    except ValidationError as exc:
+                        raise validation_http_exception(exc, source="form") from exc
+
+            for ff_spec in form_fields_spec:
+                ff_key = ff_spec.alias or ff_spec.name
+                if ff_key not in form_data:
+                    if ff_spec.required:
+                        msg = f"Missing required form field {ff_key!r}."
+                        raise HTTPException(
+                            422,
+                            msg,
+                            error_code="validation_error",
+                            errors=(
+                                FieldError(
+                                    loc=("form", ff_key),
+                                    message=msg,
+                                    type="missing",
+                                ),
+                            ),
+                        )
+                    kwargs[ff_spec.name] = ff_spec.default if ff_spec.has_default else None
+                else:
+                    kwargs[ff_spec.name] = coerce_scalar(
+                        form_data[ff_key],
+                        ff_spec.annotation,
+                        ff_key,
+                        location="form",
+                    )
 
         if body_param_spec is not None and body_adapter is not None:
             raw_body = await read_request_body(receive, max_bytes=max_body_bytes)
@@ -1125,22 +1221,20 @@ def _build_specialized_route_handler(
 
         return kwargs
 
-    async def _dispatch(
+    async def _dispatch_inner(
         scope: HTTPScope,
         receive: Receive,
         send: Send,
         path_params: dict[str, str],
+        multipart_data: MultipartFormData | None,
     ) -> None:
-        if needs_render_mode_ctx:
-            set_active_render_mode(effective_mode)
-        if effective_auth is not None and not needs_outer_auth:
-            require_auth(
-                effective_auth.scopes,
-                www_authenticate=effective_auth.www_authenticate,
-            )
         if default_headers:
             send = wrap_send_with_default_headers(send, default_headers)
-        kwargs = await _extract_http_kwargs(scope, receive, path_params) if has_http_params else {}
+        kwargs = (
+            await _extract_http_kwargs(scope, receive, path_params, multipart_data)
+            if has_http_params
+            else {}
+        )
 
         if not needs_di:
             if is_async:
@@ -1217,6 +1311,34 @@ def _build_specialized_route_handler(
                 return
 
         await send_json_bytes(send, status_code, encoded_fallback)
+
+    async def _dispatch(
+        scope: HTTPScope,
+        receive: Receive,
+        send: Send,
+        path_params: dict[str, str],
+    ) -> None:
+        if needs_render_mode_ctx:
+            set_active_render_mode(effective_mode)
+        if effective_auth is not None and not needs_outer_auth:
+            require_auth(
+                effective_auth.scopes,
+                www_authenticate=effective_auth.www_authenticate,
+            )
+        if file_params_spec:
+            allow_urlencoded = not any(f.required for f in file_params_spec)
+            multipart_data = await parse_route_multipart(
+                scope,
+                receive,
+                max_body_bytes=max_body_bytes,
+                allow_urlencoded=allow_urlencoded,
+            )
+            try:
+                await _dispatch_inner(scope, receive, send, path_params, multipart_data)
+            finally:
+                await multipart_data.close()
+            return
+        await _dispatch_inner(scope, receive, send, path_params, None)
 
     return _finalize_dispatch(_dispatch)
 
@@ -1588,6 +1710,7 @@ def render_compiled_app_source(
     has_cached_routes = any(r.server_cache is not None for r in active_runtime_routes)
     has_rate_limited_routes = any(bool(r.rate_limits) for r in active_runtime_routes)
     has_default_headers = any(bool(r.response_headers) for r in active_runtime_routes)
+    has_multipart_routes = any(bool(r.file_params) for r in active_runtime_routes)
     uses_matcher_builder = has_di or has_cached_routes or has_rate_limited_routes
 
     has_app_csrf = app_settings is not None and app_settings.csrf is not None
@@ -1882,6 +2005,7 @@ def render_compiled_app_source(
         "    coerce_uuid,",
         "    parse_cookie_map,",
         "    parse_header_map,",
+        *(["    parse_route_multipart,"] if has_multipart_routes else []),
         "    parse_query_params,",
         "    read_request_body,",
         *(["    resolve_rate_limit_metadata_from_target,"] if needs_resolve_rl_meta_helper else []),
@@ -1902,9 +2026,11 @@ def render_compiled_app_source(
             else []
         ),
         *([f"from shetabpy.http.csrf import {', '.join(csrf_imports)}"] if csrf_imports else []),
+        *(["from shetabpy.http.multipart import bind_file_param"] if has_multipart_routes else []),
         f"from shetabpy.http.rate_limit import {', '.join(rl_imports)}",
         "from shetabpy.http.request import Request",
         "from shetabpy.http.response import Response",
+        "from shetabpy.storage import StorageBackend, StorageConfig, create_storage_backend",
     ]
     if has_render_mode_ctx:
         lines.append("from shetabpy.core.context import set_active_render_mode")
@@ -1985,6 +2111,8 @@ def render_compiled_app_source(
                 "    cache_backend: CacheBackend,",
                 "    rate_limit_config: RateLimitConfig,",
                 "    rate_limit_backend: RateLimitBackend,",
+                "    storage_config: StorageConfig,",
+                "    storage_backend: StorageBackend,",
                 ") -> DependencyGraph:",
                 "    graph = DependencyGraph()",
                 "    graph.add_instance(ShetabConfig, config, replace=True)",
@@ -1992,6 +2120,8 @@ def render_compiled_app_source(
                 "    graph.add_instance(CacheBackend, cache_backend, replace=True)",
                 "    graph.add_instance(RateLimitConfig, rate_limit_config, replace=True)",
                 "    graph.add_instance(RateLimitBackend, rate_limit_backend, replace=True)",
+                "    graph.add_instance(StorageConfig, storage_config, replace=True)",
+                "    graph.add_instance(StorageBackend, storage_backend, replace=True)",
             ]
         )
         if di_graph is not None:
@@ -2278,28 +2408,94 @@ def render_compiled_app_source(
             )
             call_args.append(f"{route_def.request_param.name}=_req_obj")
 
-        if route_def.form_param is not None and form_adapter_name is not None:
-            f_spec = route_def.form_param
-            if route_def.request_param is not None:
+        if route_def.file_params:
+            allow_urlencoded = not any(f.required for f in route_def.file_params)
+            handler_lines.extend(
+                [
+                    f"{indent}async with await parse_route_multipart(",
+                    f"{indent}    scope,",
+                    f"{indent}    receive,",
+                    f"{indent}    max_body_bytes={max_body_bytes},",
+                    f"{indent}    allow_urlencoded={allow_urlencoded!r},",
+                    f"{indent}) as _multipart:",
+                ]
+            )
+            indent = f"{indent}    "
+            for f_idx, f_spec in enumerate(route_def.file_params):
+                f_key = f_spec.alias or f_spec.name
+                f_var = f"_file_{f_idx}"
+                handler_lines.extend(
+                    [
+                        f"{indent}{f_var} = bind_file_param(",
+                        f"{indent}    _multipart,",
+                        f"{indent}    name={f_spec.name!r},",
+                        f"{indent}    wire_name={f_key!r},",
+                        f"{indent}    is_multi={f_spec.is_multi!r},",
+                        f"{indent}    required={f_spec.required!r},",
+                        f"{indent}    has_default={f_spec.has_default!r},",
+                        f"{indent}    default={f_spec.default!r},",
+                        f"{indent}    max_bytes={f_spec.max_bytes!r},",
+                        f"{indent}    allowed_types={f_spec.allowed_types!r},",
+                        f"{indent})",
+                    ]
+                )
+                call_args.append(f"{f_spec.name}={f_var}")
+
+        if route_def.form_param is not None or route_def.form_fields:
+            if route_def.file_params:
+                handler_lines.append(f"{indent}_form_data = _multipart.field_map()")
+            elif route_def.request_param is not None:
                 handler_lines.append(f"{indent}_form_data = await _req_obj.form()")
             else:
                 handler_lines.append(
                     f"{indent}_form_data = await Request("
                     f"scope, receive, max_body_bytes={max_body_bytes}).form()"
                 )
-            default_form_expr = repr(f_spec.default) if f_spec.has_default else "None"
-            handler_lines.extend(
-                [
-                    f"{indent}if not _form_data and not {f_spec.required!r}:",
-                    f"{indent}    _form_val = {default_form_expr}",
-                    f"{indent}else:",
-                    f"{indent}    try:",
-                    f"{indent}        _form_val = {form_adapter_name}.validate_python(_form_data)",
-                    f"{indent}    except ValidationError as exc:",
-                    f"{indent}        raise validation_http_exception(exc, source='form') from exc",
-                ]
-            )
-            call_args.append(f"{f_spec.name}=_form_val")
+
+            if route_def.form_param is not None and form_adapter_name is not None:
+                f_spec = route_def.form_param
+                default_form_expr = repr(f_spec.default) if f_spec.has_default else "None"
+                handler_lines.extend(
+                    [
+                        f"{indent}if not _form_data and not {f_spec.required!r}:",
+                        f"{indent}    _form_val = {default_form_expr}",
+                        f"{indent}else:",
+                        f"{indent}    try:",
+                        (
+                            f"{indent}        _form_val = "
+                            f"{form_adapter_name}.validate_python(_form_data)"
+                        ),
+                        f"{indent}    except ValidationError as exc:",
+                        (
+                            f"{indent}        raise validation_http_exception("
+                            "exc, source='form') from exc"
+                        ),
+                    ]
+                )
+                call_args.append(f"{f_spec.name}=_form_val")
+
+            for ff_idx, ff_spec in enumerate(route_def.form_fields):
+                ff_key = ff_spec.alias or ff_spec.name
+                ff_var = f"_ff_{ff_idx}"
+                handler_lines.append(f"{indent}if {ff_key!r} not in _form_data:")
+                if ff_spec.required:
+                    msg = repr(f"Missing required form field {ff_key!r}.")
+                    err_expr = (
+                        f"(FieldError(loc=('form', {ff_key!r}), message={msg}, type='missing'),)"
+                    )
+                    handler_lines.append(
+                        f"{indent}    raise HTTPException("
+                        f"422, {msg}, error_code='validation_error', errors={err_expr})"
+                    )
+                else:
+                    default_expr = repr(ff_spec.default) if ff_spec.has_default else "None"
+                    handler_lines.append(f"{indent}    {ff_var} = {default_expr}")
+                handler_lines.append(f"{indent}else:")
+                coerced_ff = _scalar_coercer_expr(
+                    ff_spec, f"_form_data[{ff_key!r}]", location="form"
+                )
+                handler_lines.append(f"{indent}    {ff_var} = {coerced_ff}")
+                call_args.append(f"{ff_spec.name}={ff_var}")
 
         if route_def.body_param is not None and body_adapter_name is not None:
             b_spec = route_def.body_param
@@ -3073,6 +3269,8 @@ def render_compiled_app_source(
                 "    cache_backend: CacheBackend | None = None,",
                 "    rate_limit_config: RateLimitConfig | None = None,",
                 "    rate_limit_backend: RateLimitBackend | None = None,",
+                "    storage_config: StorageConfig | None = None,",
+                "    storage_backend: StorageBackend | None = None,",
                 ") -> Shetab:",
                 '    """Instantiate a Shetab application backed by precompiled AOT handlers."""',
                 *(
@@ -3102,6 +3300,14 @@ def render_compiled_app_source(
                 "            resolved_rl_config, cache_backend=resolved_cache_backend",
                 "        )",
                 "    )",
+                "    resolved_storage_config = (",
+                "        storage_config if storage_config is not None else StorageConfig()",
+                "    )",
+                "    resolved_storage_backend = (",
+                "        storage_backend",
+                "        if storage_backend is not None",
+                "        else create_storage_backend(resolved_storage_config)",
+                "    )",
                 "    compiled_app = Shetab(",
                 "        config=resolved_config,",
                 "        http_handler=_compiled_http_handler,",
@@ -3109,6 +3315,8 @@ def render_compiled_app_source(
                 "        cache_backend=resolved_cache_backend,",
                 "        rate_limit=resolved_rl_config,",
                 "        rate_limit_backend=resolved_rl_backend,",
+                "        storage=resolved_storage_config,",
+                "        storage_backend=resolved_storage_backend,",
                 *extra_kwargs_multiline,
                 "    )",
                 *(
@@ -3167,6 +3375,8 @@ def render_compiled_app_source(
                 "    cache_backend: CacheBackend | None = None,",
                 "    rate_limit_config: RateLimitConfig | None = None,",
                 "    rate_limit_backend: RateLimitBackend | None = None,",
+                "    storage_config: StorageConfig | None = None,",
+                "    storage_backend: StorageBackend | None = None,",
                 ") -> Shetab:",
                 '    """Instantiate a Shetab app backed by precompiled AOT handlers."""',
                 "    resolved_config = (",
@@ -3190,6 +3400,14 @@ def render_compiled_app_source(
                 "            resolved_rl_config, cache_backend=resolved_cache_backend",
                 "        )",
                 "    )",
+                "    resolved_storage_config = (",
+                "        storage_config if storage_config is not None else StorageConfig()",
+                "    )",
+                "    resolved_storage_backend = (",
+                "        storage_backend",
+                "        if storage_backend is not None",
+                "        else create_storage_backend(resolved_storage_config)",
+                "    )",
                 *(
                     [
                         "    container = DIContainer(",
@@ -3199,6 +3417,8 @@ def render_compiled_app_source(
                         "            resolved_cache_backend,",
                         "            resolved_rl_config,",
                         "            resolved_rl_backend,",
+                        "            resolved_storage_config,",
+                        "            resolved_storage_backend,",
                         "        )",
                         "    )",
                     ]
@@ -3261,6 +3481,8 @@ def render_compiled_app_source(
                 "        cache_backend=resolved_cache_backend,",
                 "        rate_limit=resolved_rl_config,",
                 "        rate_limit_backend=resolved_rl_backend,",
+                "        storage=resolved_storage_config,",
+                "        storage_backend=resolved_storage_backend,",
                 *extra_kwargs_multiline,
                 "    )",
                 *(
@@ -3366,6 +3588,8 @@ def render_manifest_json(
                 "query_params": [q.alias or q.name for q in route_def.query_params],
                 "di_params": [token_label(d.annotation) for d in route_def.di_params],
                 "has_body": route_def.body_param is not None,
+                "has_multipart": bool(route_def.file_params),
+                "file_params": [f.alias or f.name for f in route_def.file_params],
                 "render_mode": route_def.render_mode or "json",
                 "version": route_def.version,
                 "include_in_schema": route_def.include_in_schema,

@@ -176,12 +176,15 @@ class ParamSpec:
     """Validated parameter binding specification for a compiled route."""
 
     name: str
-    kind: Literal["path", "query", "body", "di", "request", "header", "cookie", "form"]
+    kind: Literal["path", "query", "body", "di", "request", "header", "cookie", "form", "file"]
     annotation: object
     required: bool
     has_default: bool = False
     default: object = None
     alias: str | None = None
+    is_multi: bool = False
+    max_bytes: int | None = None
+    allowed_types: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +215,8 @@ class RouteDefinition:
     header_params: tuple[ParamSpec, ...] = ()
     cookie_params: tuple[ParamSpec, ...] = ()
     form_param: ParamSpec | None = None
+    form_fields: tuple[ParamSpec, ...] = ()
+    file_params: tuple[ParamSpec, ...] = ()
     controller_cls: type[object] | None = None
     router_module: str | None = None
     router_name: str | None = None

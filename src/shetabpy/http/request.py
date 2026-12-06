@@ -13,6 +13,7 @@ from shetabpy.core.asgi import HTTPScope, Receive
 from shetabpy.core.context import get_request_context
 from shetabpy.exceptions import ClientDisconnect, HTTPException
 from shetabpy.http.headers import Headers, parse_cookies
+from shetabpy.http.multipart import MultipartFormData, parse_multipart_stream
 
 
 def _parse_trusted_networks(
@@ -319,3 +320,20 @@ class Request:
         """Parse an application/x-www-form-urlencoded body (last value wins)."""
         multi = await self.form_multi()
         return {key: values[-1] for key, values in multi.items() if values}
+
+    async def multipart(
+        self,
+        *,
+        max_parts: int = 1000,
+        max_part_header_bytes: int = 16_384,
+        spool_threshold: int = 1_048_576,
+    ) -> MultipartFormData:
+        """Stream and parse a multipart/form-data body into fields and UploadedFile objects."""
+        return await parse_multipart_stream(
+            self.headers.get("content-type", ""),
+            self._receive,
+            max_body_bytes=self._max_body_bytes,
+            max_parts=max_parts,
+            max_part_header_bytes=max_part_header_bytes,
+            spool_threshold=spool_threshold,
+        )

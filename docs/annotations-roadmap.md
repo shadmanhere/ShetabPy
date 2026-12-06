@@ -184,30 +184,30 @@ src/shetabpy/
 
 ---
 
-### Phase 5 — Multipart File Uploads (`UploadedFile`) & Env-Switchable S3-Compatible Storage
+### Phase 5 — Multipart File Uploads (`UploadedFile`) & Env-Switchable S3-Compatible Storage *(Completed)*
 
 **Goal:** Support streaming `multipart/form-data` file uploads natively on raw ASGI 3.0 (no Starlette dependency) paired with an env-switchable object storage layer that starts on `filesystem` (500MB/1-vCPU VPS) and switches to AWS S3, Cloudflare R2, MinIO, or custom providers via `.env` with zero code changes.
 
-- [ ] **Packaging & Env Config (`pyproject.toml`, `src/shetabpy/storage/interfaces.py`, `src/shetabpy/storage/factory.py`):**
+- [x] **Packaging & Env Config (`pyproject.toml`, `src/shetabpy/storage/interfaces.py`, `src/shetabpy/storage/factory.py`):**
   - Add optional `s3 = ["boto3>=1.35,<2"]` extra in `pyproject.toml` (core `dependencies` stay minimal; `filesystem` and `memory` storage use Python stdlib only).
   - Implement `StorageConfig(BaseSettings)` (`env_prefix="SHETAB_STORAGE_"`: `backend="filesystem"`, `dir=".shetab/uploads"`, `bucket=None`, `endpoint_url=None`, `region="auto"`, `access_key_id=None`, `secret_access_key: SecretStr | None = None`, `key_prefix=""`, `public_base_url=None`, `force_path_style=False`).
   - Implement `StoredObject` dataclass (`key`, `size`, `content_type`, `etag`, `url`) and `StorageBackend` protocol (`put`, `get`, `stream`, `delete`, `exists`, `url`, `startup`, `shutdown`, `ping`) plus `create_storage_backend(config)` supporting `"filesystem"`, `"memory"`, `"s3"`, and arbitrary `"module.path:factory"` custom backends.
   - Wire `StorageBackend` into `Shetab`'s `LifecycleManager` (`startup`/`shutdown`), auto-register it in `DIContainer` for `Inject[StorageBackend]`, and expose optional `/readyz` health integration.
-- [ ] **Built-in Storage Backends (`src/shetabpy/storage/filesystem.py`, `memory.py`, `s3.py`):**
+- [x] **Built-in Storage Backends (`src/shetabpy/storage/filesystem.py`, `memory.py`, `s3.py`):**
   - `FilesystemStorageBackend` (default): canonical path-traversal guards (`Path.resolve().is_relative_to(root)`), atomic writes via temp file + `os.replace` (Windows + POSIX safe), streaming chunk reads/writes via `asyncio.to_thread` (low RAM on a 500MB VPS), and URL generation via `public_base_url`.
   - `InMemoryStorageBackend`: isolated per-app in-memory store for fast unit and integration tests.
   - `S3StorageBackend`: lazy-imported `boto3` client offloaded via `asyncio.to_thread` (raises clear `ConfigurationError` when `SHETAB_STORAGE_BACKEND=s3` without `shetabpy[s3]`), compatible with AWS S3 (including IAM/IRSA), Cloudflare R2 (`endpoint_url` + `region="auto"`), MinIO (`force_path_style=True`), streaming `upload_fileobj` from spooled `UploadedFile` without loading entire files into RAM, and presigned `url(key, expires_in=...)` support.
-- [ ] **Raw ASGI Multipart Parser (`src/shetabpy/http/multipart.py`):**
+- [x] **Raw ASGI Multipart Parser (`src/shetabpy/http/multipart.py`):**
   - Implement streaming `multipart/form-data` boundary parser reading directly from ASGI `receive()` without buffering unbounded payloads into RAM.
   - Enforce `ShetabConfig.max_request_body_bytes`, `max_parts`, `max_part_header_bytes`, and spool large file parts to temporary files above a configurable memory threshold with guaranteed cleanup on scope exit.
   - Provide `UploadedFile` (`filename`, `content_type`, `size`, `async def read()`, `async def chunks()`, `async def save(storage, key=..., prefix=...)`, `async def close()`) streaming directly into any `StorageBackend` with safe filename sanitization.
-- [ ] **Parameter Binding & Validation (`src/shetabpy/http/params.py`, `src/shetabpy/routing/registry.py`, `src/shetabpy/core/compiler.py`):**
+- [x] **Parameter Binding & Validation (`src/shetabpy/http/params.py`, `src/shetabpy/routing/registry.py`, `src/shetabpy/core/compiler.py`):**
   - Support `file: UploadedFile`, `files: list[UploadedFile]`, `file: UploadedFile | None = None`, optional `Annotated[UploadedFile, File(max_bytes=..., allowed_types=...)]` constraints, and mixed `Form` fields + `UploadedFile` parameters.
   - Reject `UploadedFile` on `GET`/`HEAD`/`DELETE` routes or alongside a JSON `BaseModel` body with `RouteValidationError` at compile time.
   - Integrate cleanup into both in-memory compiled handlers and `.shetab/compiled_app.py`.
-- [ ] **OpenAPI 3.1 Support (`src/shetabpy/typescript/schemas.py`):**
+- [x] **OpenAPI 3.1 Support (`src/shetabpy/typescript/schemas.py`):**
   - Emit `multipart/form-data` requestBody schemas with `format: binary` properties for `UploadedFile` and `array` of `binary` for `list[UploadedFile]`.
-- [ ] **Tests & `.env.example`:** Document `SHETAB_STORAGE_*` in `.env.example`; add tests for single file, multi-file, optional file, mixed text fields + files, `File(max_bytes=..., allowed_types=...)` validation, oversized payload `413`, malformed boundary `400`, temp-file cleanup on handler exception, `FilesystemStorageBackend` (atomic writes, path-traversal rejection, streaming, delete/exists), `InMemoryStorageBackend`, `S3StorageBackend` (mocked AWS S3 + Cloudflare R2 `endpoint_url` + presigned URL + missing-extra `ConfigurationError`), env-only switching (`SHETAB_STORAGE_BACKEND=filesystem|memory|s3|custom`), `Inject[StorageBackend]`, `UploadedFile.save(...)` streaming, proof that core apps never import `boto3`, OpenAPI schema output, and AOT parity.
+- [x] **Tests & `.env.example`:** Document `SHETAB_STORAGE_*` in `.env.example`; add tests for single file, multi-file, optional file, mixed text fields + files, `File(max_bytes=..., allowed_types=...)` validation, oversized payload `413`, malformed boundary `400`, temp-file cleanup on handler exception, `FilesystemStorageBackend` (atomic writes, path-traversal rejection, streaming, delete/exists), `InMemoryStorageBackend`, `S3StorageBackend` (mocked AWS S3 + Cloudflare R2 `endpoint_url` + presigned URL + missing-extra `ConfigurationError`), env-only switching (`SHETAB_STORAGE_BACKEND=filesystem|memory|s3|custom`), `Inject[StorageBackend]`, `UploadedFile.save(...)` streaming, proof that core apps never import `boto3`, OpenAPI schema output, and AOT parity.
 
 ---
 
