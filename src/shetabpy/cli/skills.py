@@ -188,7 +188,9 @@ built directly on raw ASGI 3.0.
 ## Project Layout & Discovery
 
 - Configuration lives in `pyproject.toml` under `[tool.shetabpy]` (`scan`, `output_dir`).
-- Environment variables load via `ShetabConfig` (`SHETAB_*`) and `DatabaseConfig` (`SHETAB_DB_*`).
+- Environment variables load via `ShetabConfig` (`SHETAB_*`), `DatabaseConfig` (`SHETAB_DB_*`),
+  `CacheConfig` (`SHETAB_CACHE_*`), `RateLimitConfig` (`SHETAB_RATE_LIMIT_*`), and
+  `StorageConfig` (`SHETAB_STORAGE_*`).
 - Every scanned package and subpackage **must** contain `__init__.py` so `pkgutil.walk_packages`
   discovers `@Controller`, `@GET`/`@POST`, `@Service`, and `@Provider` symbols.
 - Feature modules follow a 4-layer structure:
@@ -218,7 +220,9 @@ uv run shetabpy generate types
 uv run shetabpy dev
 uv run shetabpy start --workers 2
 
-# Check or refresh AI skills after upgrading ShetabPy
+# Check or refresh `.env.example` and AI skills after upgrading ShetabPy
+uv run shetabpy env status
+uv run shetabpy env update
 uv run shetabpy skills status
 uv run shetabpy skills update
 ```
@@ -404,7 +408,10 @@ def _render_config_and_deployment_ref(version: str) -> str:
 
 - Loads from environment variables and `.env` automatically (see `.env.example`):
   `SHETAB_APP_NAME`, `SHETAB_ENVIRONMENT`, `SHETAB_DEBUG`, `SHETAB_HOST`, `SHETAB_PORT`,
-  `SHETAB_WORKERS`, `SHETAB_LOG_LEVEL`, `SHETAB_LOG_FORMAT`, `SHETAB_MAX_REQUEST_BODY_BYTES`.
+  `SHETAB_WORKERS`, `SHETAB_LOG_LEVEL`, `SHETAB_LOG_FORMAT`, `SHETAB_MAX_REQUEST_BODY_BYTES`,
+  `SHETAB_REQUIRE_AUTH_BY_DEFAULT`, `SHETAB_TRUSTED_PROXIES`.
+- Keep `.env.example` synchronized across ShetabPy upgrades with `shetabpy env status` and
+  `shetabpy env update` (merges missing keys non-destructively while preserving custom entries).
 - In `production`, `expose_error_details` is always `False` even if `SHETAB_DEBUG=true`.
 - Structured logging (`text` or `json`) automatically redacts sensitive keys (`password`, `secret`,
   `token`, `authorization`, `cookie`, `api_key`, etc.).

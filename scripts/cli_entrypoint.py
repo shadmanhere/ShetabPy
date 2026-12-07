@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-_PROJECT_SCOPED_COMMANDS = {"build", "check", "routes", "dev", "start"}
+_PROJECT_SCOPED_COMMANDS = {"build", "check", "routes", "dev", "start", "env", "skills"}
 
 
 def _find_local_venv_cli() -> Path | None:

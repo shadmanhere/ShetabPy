@@ -114,6 +114,7 @@ uv add "shetabpy[db] @ git+https://github.com/shadmanhere/ShetabPy.git@main"
 
 ```bash
 uv sync --upgrade-package shetabpy
+uv run shetabpy env update
 uv run shetabpy skills update
 ```
 
@@ -241,6 +242,8 @@ output_dir = ".shetab"
 | `shetabpy new <name>` | Scaffold a new project configured for `uv` and AOT builds |
 | `shetabpy generate module <name>` (`g mod`) | Scaffold a feature module (`model.py`, `repository.py`, `service.py`, `controller.py`) |
 | `shetabpy generate controller\|service\|repository\|model <name>` | Scaffold an individual layer file (short aliases: `g ctrl`, `svc`, `repo`) |
+| `shetabpy env status [--check]` | Check whether `.env.example` includes all current ShetabPy configuration keys |
+| `shetabpy env update [--check] [--force]` | Non-destructively add missing ShetabPy keys to `.env.example` (preserving custom keys/values) |
 | `shetabpy skills status` | Check installed AI skill version vs. current ShetabPy version |
 | `shetabpy skills update [--check] [--force]` | Install or upgrade versioned AI skills in `.agents/skills/` |
 | `shetabpy check --scan <mod>` | Validate routes, signatures, conflicts, and the DI graph without writing files |

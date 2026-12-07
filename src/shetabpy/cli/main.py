@@ -14,6 +14,13 @@ from pathlib import Path
 from typing import cast
 
 from shetabpy import __version__
+from shetabpy.cli.env import (
+    DEFAULT_ENV_EXAMPLE_FILE,
+    expected_env_keys,
+    inspect_env_status,
+    render_env_example,
+    update_env_example,
+)
 from shetabpy.cli.scaffold import ScaffoldComponent, generate_component, generate_module
 from shetabpy.cli.skills import (
     DEFAULT_SKILLS_DIR,
@@ -392,160 +399,6 @@ def _is_shetabpy_source_checkout(directory: Path) -> bool:
     return project.get("name") == "shetabpy"
 
 
-def _render_env_example(app_name: str) -> str:
-    """Render a documented `.env.example` covering all ShetabPy configuration keys."""
-    return f"""# ==============================================================================
-# Application & Server Configuration (ShetabConfig, prefix: SHETAB_)
-# ==============================================================================
-
-# Application display name reported in OpenAPI metadata and runtime info.
-# Default in ShetabConfig: "ShetabPy"
-SHETAB_APP_NAME={app_name}
-
-# Deployment environment: development | testing | staging | production.
-# In "production", internal exception details are never exposed even if debug=true.
-SHETAB_ENVIRONMENT=development
-
-# Enable debug mode (true | false).
-# Exposes internal error details in HTTP responses only when environment != production.
-SHETAB_DEBUG=false
-
-# Bind host address for `shetabpy dev` and `shetabpy start`.
-# Use 0.0.0.0 when running inside containers or production servers.
-SHETAB_HOST=127.0.0.1
-
-# TCP port to listen on (integer between 1 and 65535).
-SHETAB_PORT=8000
-
-# Number of Uvicorn worker processes for `shetabpy start` (integer >= 1).
-# Ignored by `shetabpy dev`, which always runs a single reloadable worker.
-SHETAB_WORKERS=1
-
-# Minimum log severity: DEBUG | INFO | WARNING | ERROR | CRITICAL.
-SHETAB_LOG_LEVEL=INFO
-
-# Log output format: text (human-readable) | json (structured single-line JSON).
-SHETAB_LOG_FORMAT=text
-
-# Maximum allowed HTTP request body size in bytes (integer >= 1).
-# Default is 1048576 (1 MiB); requests exceeding this return HTTP 413.
-SHETAB_MAX_REQUEST_BODY_BYTES=1048576
-
-# Require authentication by default for all routes not marked @Public (true | false).
-# When true, routes without @Authorize still require a valid AuthIdentity unless @Public.
-SHETAB_REQUIRE_AUTH_BY_DEFAULT=false
-
-# Comma-separated or JSON list of trusted proxy IPs or CIDRs (or '*' for any proxy).
-# Only forwarded headers from immediate peers matching these entries affect Request.client_ip.
-SHETAB_TRUSTED_PROXIES=
-
-# ==============================================================================
-# AOT Runtime Entrypoint (shetabpy.deployment.adapters)
-# ==============================================================================
-
-# Project-relative path to the compiled AOT artifact loaded by
-# `load_compiled_app_from_env` for multi-worker `shetabpy start`,
-# auto-reload `shetabpy dev`, and container entrypoints.
-SHETAB_COMPILED_APP=.shetab/compiled_app.py
-
-# ==============================================================================
-# Database Configuration (DatabaseConfig, prefix: SHETAB_DB_, optional [db] extra)
-# ==============================================================================
-
-# Async SQLAlchemy database connection URL.
-# Examples:
-#   sqlite+aiosqlite:///./app.db
-#   postgresql+asyncpg://user:password@localhost:5432/dbname
-SHETAB_DB_URL=sqlite+aiosqlite:///:memory:
-
-# Log all generated SQL statements via SQLAlchemy engine echo (true | false).
-SHETAB_DB_ECHO=false
-
-# Persistent connection pool size (integer >= 1).
-# Ignored for SQLite URLs or when SHETAB_DB_USE_NULL_POOL=true.
-SHETAB_DB_POOL_SIZE=5
-
-# Maximum temporary overflow connections beyond SHETAB_DB_POOL_SIZE (integer >= 0).
-SHETAB_DB_MAX_OVERFLOW=10
-
-# Seconds to wait for a pooled connection before raising a timeout error (float > 0).
-SHETAB_DB_POOL_TIMEOUT=30.0
-
-# Seconds before recycling a pooled connection (integer >= -1; -1 disables recycling).
-SHETAB_DB_POOL_RECYCLE=1800
-
-# Test pooled connections for liveness before checkout (true | false).
-SHETAB_DB_POOL_PRE_PING=true
-
-# Disable connection pooling and use SQLAlchemy NullPool (true | false).
-# Recommended true for serverless/ephemeral workloads.
-SHETAB_DB_USE_NULL_POOL=false
-
-# Automatically commit open transactions when a request-scoped AsyncSession exits
-# without error (true | false). Default false; explicit `transaction()` is recommended.
-SHETAB_DB_AUTO_COMMIT=false
-
-# ==============================================================================
-# Cache Configuration (CacheConfig, prefix: SHETAB_CACHE_)
-# ==============================================================================
-
-# Cache backend implementation: filesystem | memory | redis | noop | pkg.mod:factory.
-# Default is filesystem (safe for 500MB/1-vCPU VPS; switch to redis for Kubernetes).
-SHETAB_CACHE_BACKEND=filesystem
-
-# Directory where FilesystemCacheBackend stores sharded cache files (used when backend=filesystem).
-SHETAB_CACHE_DIR=.shetab/cache
-
-# Maximum total cached bytes on disk for filesystem backend (integer >= 1; default 100 MiB).
-SHETAB_CACHE_MAX_BYTES=104857600
-
-# Maximum number of entries in filesystem or memory cache backends (integer >= 1).
-SHETAB_CACHE_MAX_ENTRIES=10000
-
-# Redis connection URL (required when backend=redis, e.g. redis://localhost:6379/0).
-SHETAB_CACHE_URL=
-
-# Key prefix prepended to keys stored by RedisCacheBackend.
-SHETAB_CACHE_KEY_PREFIX=shetab:
-
-# Default @Cache TTL in seconds when ttl= is omitted on the decorator (integer >= 1).
-SHETAB_CACHE_DEFAULT_TTL=300
-
-# Fail open on cache backend read/write errors instead of failing the HTTP request (true | false).
-SHETAB_CACHE_FAIL_OPEN=true
-
-# Redis socket connect/read timeout in seconds (float > 0; used when backend=redis).
-SHETAB_CACHE_SOCKET_TIMEOUT=2.0
-
-# ==============================================================================
-# Rate Limit Configuration (RateLimitConfig, prefix: SHETAB_RATE_LIMIT_)
-# ==============================================================================
-
-# Rate limit backend: cache | memory | filesystem | redis | noop | pkg.mod:factory.
-# Default is 'cache' (delegates to CacheBackend with isolated key_prefix).
-SHETAB_RATE_LIMIT_BACKEND=cache
-
-# Master kill-switch for @RateLimit enforcement (true | false).
-SHETAB_RATE_LIMIT_ENABLED=true
-
-# Key prefix prepended to all rate-limit bucket counters.
-SHETAB_RATE_LIMIT_KEY_PREFIX=shetab:rl:
-
-# Directory used when SHETAB_RATE_LIMIT_BACKEND=filesystem.
-SHETAB_RATE_LIMIT_DIR=.shetab/ratelimit
-
-# Dedicated Redis URL when SHETAB_RATE_LIMIT_BACKEND=redis.
-# Falls back to CacheConfig URL when using backend=cache.
-SHETAB_RATE_LIMIT_URL=
-
-# Maximum bucket entries when using dedicated memory or filesystem backends (integer >= 1).
-SHETAB_RATE_LIMIT_MAX_ENTRIES=50000
-
-# Allow requests through if the rate-limit backend errors (true | false).
-SHETAB_RATE_LIMIT_FAIL_OPEN=true
-"""
-
-
 def _cmd_generate_module(args: argparse.Namespace) -> int:
     name: str = str(getattr(args, "name", ""))
     dir_arg: str | None = getattr(args, "dir", None)
@@ -649,7 +502,7 @@ def _cmd_new(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
     (project_dir / ".env.example").write_text(
-        _render_env_example(raw_name),
+        render_env_example(raw_name),
         encoding="utf-8",
     )
     (project_dir / "pyproject.toml").write_text(
@@ -679,8 +532,13 @@ Generated with `shetabpy new {raw_name}`.
 
 ## Configuration
 
-Copy `.env.example` to `.env` to configure `SHETAB_*` application/server settings
-and optional `SHETAB_DB_*` database settings.
+Copy `.env.example` to `.env` to configure `SHETAB_*`, `SHETAB_DB_*`, `SHETAB_CACHE_*`,
+`SHETAB_RATE_LIMIT_*`, and `SHETAB_STORAGE_*` settings. After upgrading `shetabpy`,
+keep `.env.example` up to date with:
+
+```bash
+uv run shetabpy env update
+```
 
 ## Quickstart
 
@@ -734,6 +592,60 @@ app = Shetab(scan=["{pkg_name}"])
         install_or_update_skills(cwd=project_dir)
 
     print(f"Created ShetabPy project at {project_dir.as_posix()}")
+    return 0
+
+
+def _cmd_env_status(args: argparse.Namespace) -> int:
+    file_arg: str | None = getattr(args, "file", None)
+    check = bool(getattr(args, "check", False))
+    status = inspect_env_status(file_arg=file_arg)
+    total = len(expected_env_keys())
+    print(
+        f"ShetabPy env example status: {status.state} "
+        f"(file={status.file_path.as_posix()}, missing={len(status.missing_keys)}/{total})"
+    )
+    if status.missing_keys:
+        print(f"Missing keys: {', '.join(status.missing_keys)}")
+    if check and status.state != "up_to_date":
+        return 1
+    return 0
+
+
+def _cmd_env_update(args: argparse.Namespace) -> int:
+    file_arg: str | None = getattr(args, "file", None)
+    force = bool(getattr(args, "force", False))
+    check = bool(getattr(args, "check", False))
+
+    if check:
+        status = inspect_env_status(file_arg=file_arg)
+        if status.state == "up_to_date":
+            print(f"ShetabPy env example is up to date at {status.file_path.as_posix()}.")
+            return 0
+        print(
+            f"ShetabPy env example is {status.state} at {status.file_path.as_posix()} "
+            f"(missing={len(status.missing_keys)}: {', '.join(status.missing_keys)}). "
+            "Run `shetabpy env update` to add missing keys."
+        )
+        return 1
+
+    result = update_env_example(file_arg=file_arg, force=force)
+    if result.action == "up_to_date":
+        print(f"ShetabPy env example is already up to date at {result.file_path.as_posix()}.")
+    elif result.action == "created":
+        print(
+            f"Created ShetabPy env example at {result.file_path.as_posix()} "
+            f"({len(result.added_keys)} keys)."
+        )
+    elif result.action == "overwritten":
+        print(
+            f"Regenerated ShetabPy env example at {result.file_path.as_posix()} "
+            f"(added {len(result.added_keys)} missing keys)."
+        )
+    else:
+        print(
+            f"Updated {result.file_path.as_posix()} with {len(result.added_keys)} new key(s): "
+            f"{', '.join(result.added_keys)}"
+        )
     return 0
 
 
@@ -982,6 +894,49 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip generating versioned AI agent skills under .agents/skills/.",
     )
     new_cmd.set_defaults(func=_cmd_new)
+
+    env_parser = subparsers.add_parser(
+        "env",
+        help="Inspect or update `.env.example` with ShetabPy configuration keys.",
+    )
+    env_subparsers = env_parser.add_subparsers(dest="env_action", required=True)
+
+    env_status_cmd = env_subparsers.add_parser(
+        "status",
+        help="Check whether `.env.example` includes all ShetabPy configuration keys.",
+    )
+    env_status_cmd.add_argument(
+        "--file",
+        default=None,
+        help=f"Project-relative env example path (default: {DEFAULT_ENV_EXAMPLE_FILE}).",
+    )
+    env_status_cmd.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit with status 1 if `.env.example` is missing or outdated.",
+    )
+    env_status_cmd.set_defaults(func=_cmd_env_status)
+
+    env_update_cmd = env_subparsers.add_parser(
+        "update",
+        help="Non-destructively add missing ShetabPy keys to `.env.example`.",
+    )
+    env_update_cmd.add_argument(
+        "--file",
+        default=None,
+        help=f"Project-relative env example path (default: {DEFAULT_ENV_EXAMPLE_FILE}).",
+    )
+    env_update_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite the file completely with a freshly rendered `.env.example`.",
+    )
+    env_update_cmd.add_argument(
+        "--check",
+        action="store_true",
+        help="Check if `.env.example` needs updating without modifying files (exit 1 if outdated).",
+    )
+    env_update_cmd.set_defaults(func=_cmd_env_update)
 
     skills_parser = subparsers.add_parser(
         "skills",

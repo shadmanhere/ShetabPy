@@ -14,6 +14,7 @@ from shetabpy.cli.main import main
 from shetabpy.config import ShetabConfig
 from shetabpy.database import DatabaseConfig
 from shetabpy.http.rate_limit import RateLimitConfig
+from shetabpy.storage import StorageConfig
 
 
 def _create_cli_app_module(root: Path, mod_name: str, *, duplicate: bool = False) -> None:
@@ -383,6 +384,7 @@ def test_cli_new_generates_documented_env_example(
         | {f"SHETAB_DB_{name.upper()}" for name in DatabaseConfig.model_fields}
         | {f"SHETAB_CACHE_{name.upper()}" for name in CacheConfig.model_fields}
         | {f"SHETAB_RATE_LIMIT_{name.upper()}" for name in RateLimitConfig.model_fields}
+        | {f"SHETAB_STORAGE_{name.upper()}" for name in StorageConfig.model_fields}
     )
     assert set(parsed) == expected_keys
     assert parsed["SHETAB_COMPILED_APP"] == ".shetab/compiled_app.py"
@@ -436,6 +438,18 @@ def test_cli_new_generates_documented_env_example(
     assert rl_cfg.url is None
     assert rl_cfg.max_entries == 50_000
     assert rl_cfg.fail_open is True
+
+    storage_cfg = StorageConfig()
+    assert storage_cfg.backend == "filesystem"
+    assert storage_cfg.dir == ".shetab/uploads"
+    assert storage_cfg.bucket is None
+    assert storage_cfg.endpoint_url is None
+    assert storage_cfg.region == "auto"
+    assert storage_cfg.access_key_id is None
+    assert storage_cfg.secret_access_key is None
+    assert storage_cfg.key_prefix == ""
+    assert storage_cfg.public_base_url is None
+    assert storage_cfg.force_path_style is False
 
 
 async def test_cli_generate_module_and_individual_files_end_to_end(
@@ -670,3 +684,57 @@ def test_cli_hardened_error_handling_exit_codes_and_verbose(
     monkeypatch.setattr(cli_main, "_cmd_check", raise_interrupt)
     assert main(["check"]) == 130
     assert "Interrupted." in capsys.readouterr().err
+
+
+def test_cli_env_status_and_update_workflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert main(["new", "env-upgrade-api"]) == 0
+    capsys.readouterr()
+
+    proj_dir = tmp_path / "env-upgrade-api"
+    monkeypatch.chdir(proj_dir)
+
+    assert main(["env", "status", "--check"]) == 0
+    assert "up_to_date" in capsys.readouterr().out
+    assert main(["env", "update", "--check"]) == 0
+    capsys.readouterr()
+
+    env_example = proj_dir / ".env.example"
+    # Simulate an older scaffold missing SHETAB_STORAGE_* and having a custom var.
+    kept_lines = [
+        line
+        for line in env_example.read_text(encoding="utf-8").splitlines()
+        if not line.startswith("SHETAB_STORAGE_")
+    ]
+    env_example.write_text(
+        "MY_CUSTOM_SECRET=keep-me\n" + "\n".join(kept_lines) + "\n",
+        encoding="utf-8",
+    )
+
+    assert main(["env", "status", "--check"]) == 1
+    out_status = capsys.readouterr().out
+    assert "outdated" in out_status
+    assert "SHETAB_STORAGE_BACKEND" in out_status
+
+    assert main(["env", "update", "--check"]) == 1
+    capsys.readouterr()
+
+    assert main(["env", "update"]) == 0
+    out_update = capsys.readouterr().out
+    assert "Updated .env.example" in out_update
+    assert "SHETAB_STORAGE_BACKEND" in out_update
+
+    updated_content = env_example.read_text(encoding="utf-8")
+    assert "MY_CUSTOM_SECRET=keep-me" in updated_content
+    assert "SHETAB_STORAGE_BACKEND=filesystem" in updated_content
+    assert main(["env", "status", "--check"]) == 0
+    capsys.readouterr()
+
+    assert main(["env", "update", "--force"]) == 0
+    assert "Regenerated ShetabPy env example" in capsys.readouterr().out
+    assert "MY_CUSTOM_SECRET=keep-me" not in env_example.read_text(encoding="utf-8")
+    assert "SHETAB_APP_NAME=env-upgrade-api" in env_example.read_text(encoding="utf-8")
